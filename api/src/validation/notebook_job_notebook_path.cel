@@ -1,0 +1,5 @@
+!self.spec.notebook.startsWith("/") &&
+!self.spec.notebook.contains("//") &&
+!self.spec.notebook.matches("(^|/)[.][.]?(/|$)") &&
+!self.spec.notebook.matches("[[:cntrl:]]") &&
+self.spec.notebook.endsWith(".py")

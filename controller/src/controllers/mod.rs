@@ -1,6 +1,7 @@
 pub mod budget;
 pub mod cache_job;
 pub mod import_job;
+pub mod notebook_job;
 
 pub(crate) mod http_route;
 pub(crate) mod ingress;

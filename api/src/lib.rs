@@ -39,14 +39,15 @@ pub use client::{Client, ClientBuilder};
 pub use crd::{
     Budget, BudgetResourceStatus, BudgetSpec, BudgetStatus, CacheJob, CacheJobField, CacheJobSpec,
     ImportJob, ImportJobFile, ImportJobInput, ImportJobOutput, ImportJobS3Input, ImportJobSpec,
-    ImportJobStatus, LogLevel, Pool, PoolSpec, PoolStatus, Requirement, Runner, RunnerClaim,
-    RunnerCommand, RunnerField, RunnerIngress, RunnerLifecycle, RunnerSpec, RunnerStatus,
-    RunnerTls, RunnerToken, StorageRequirement, Workspace, WorkspaceArchiveStatus, WorkspaceDir,
-    WorkspaceDirContentUrl, WorkspaceDirDirectory, WorkspaceDirEntry, WorkspaceDirField,
-    WorkspaceDirFile, WorkspaceDirMarimo, WorkspaceDirMarimoCache, WorkspaceDirSpec,
-    WorkspaceDirSymlink, WorkspaceField, WorkspaceIndexer, WorkspaceIndexerPod,
-    WorkspacePythonRuntime, WorkspaceRestoreFrom, WorkspaceRestoreSecrets, WorkspaceSlotStatus,
-    WorkspaceSpec, WorkspaceStatus, WorkspaceStorageStatus, all_crds,
+    ImportJobStatus, LogLevel, NotebookJob, NotebookJobField, NotebookJobSpec, NotebookJobStatus,
+    Pool, PoolSpec, PoolStatus, Requirement, Runner, RunnerClaim, RunnerCommand, RunnerField,
+    RunnerIngress, RunnerLifecycle, RunnerSpec, RunnerStatus, RunnerTls, RunnerToken,
+    StorageRequirement, Workspace, WorkspaceArchiveStatus, WorkspaceDir, WorkspaceDirContentUrl,
+    WorkspaceDirDirectory, WorkspaceDirEntry, WorkspaceDirField, WorkspaceDirFile,
+    WorkspaceDirMarimo, WorkspaceDirMarimoCache, WorkspaceDirSpec, WorkspaceDirSymlink,
+    WorkspaceField, WorkspaceIndexer, WorkspaceIndexerPod, WorkspacePythonRuntime,
+    WorkspaceRestoreFrom, WorkspaceRestoreSecrets, WorkspaceSlotStatus, WorkspaceSpec,
+    WorkspaceStatus, WorkspaceStorageStatus, all_crds,
 };
 #[cfg(feature = "client")]
 pub use error::ClientBuildError;

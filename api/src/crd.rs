@@ -16,10 +16,13 @@ use crate::validation::{
     budget_selector_not_empty, import_job_convert_input, import_job_convert_output,
     import_job_immutable, import_job_input_key, import_job_max_cpu_greater_than_min,
     import_job_max_memory_greater_than_min, import_job_name_length, import_job_output_path,
-    import_job_unique_output_paths, log_level, pool_command_not_render, pool_immutable_fields,
-    pool_max_cpu_greater_than_min, pool_max_memory_greater_than_min, pool_name_is_a_service_name,
-    runner_immutable_fields, runner_max_cpu_greater_than_min, runner_max_memory_greater_than_min,
-    workspace_immutable_fields, workspace_restore_from_not_indexer_prefix,
+    import_job_unique_output_paths, log_level, notebook_job_immutable,
+    notebook_job_max_cpu_greater_than_min, notebook_job_max_memory_greater_than_min,
+    notebook_job_name_length, notebook_job_notebook_path, pool_command_not_render,
+    pool_immutable_fields, pool_max_cpu_greater_than_min, pool_max_memory_greater_than_min,
+    pool_name_is_a_service_name, runner_immutable_fields, runner_max_cpu_greater_than_min,
+    runner_max_memory_greater_than_min, workspace_immutable_fields,
+    workspace_restore_from_not_indexer_prefix,
 };
 
 use crate::{
@@ -621,6 +624,185 @@ impl ResourceFactory for ImportJob {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookJobStatus {
+    /// Empty while the run is pending or running; then exactly one of
+    /// [`crate::conditions::NOTEBOOK_SUCCEEDED`] or
+    /// [`crate::conditions::NOTEBOOK_FAILED`], which is terminal. A Failed
+    /// condition's reason says why (the `NOTEBOOK_*` reasons in
+    /// [`crate::conditions`], or Kubernetes' own, such as `Evicted`), and its
+    /// message is the run's own summary: the cell and the exception that
+    /// stopped it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conditions: Option<Vec<Condition>>,
+    /// The Job running the notebook, `<name>-notebook`, once created. Its pod
+    /// carries the `batch.kubernetes.io/job-name` label with this value, and
+    /// its log is the notebook's output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_name: Option<String>,
+    /// When the Job started: its pod may still have been scheduling and
+    /// syncing the notebook's environment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<DateTime<Utc>>,
+    /// When the run reached its terminal condition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_time: Option<DateTime<Utc>>,
+}
+
+/// Run one marimo notebook of a workspace to completion, as a batch Job: in
+/// its own environment (synced from its PEP 723 header by the workspace's
+/// runtime, as a runner's kernel is), every cell in dependency order,
+/// stopping at the first cell that raises.
+///
+/// Runs once: the spec is immutable, and a Succeeded or Failed condition is
+/// final, even if the Job is deleted later. The workspace's files are mounted
+/// read-only, so a run never changes the workspace or its archive; the
+/// notebook writes scratch files under `/tmp`. Its slot's caches stay
+/// writable, so environments it syncs warm the next run on the node.
+/// `spec.timeoutSecs` bounds the run from the Job's start, environment sync
+/// included, and also how long the NotebookJob waits for its Workspace to
+/// become Ready before failing.
+///
+/// To run a notebook as it was published, pinned and with nothing written
+/// back, point it at a throwaway Workspace restored from that version's
+/// archive: `spec.restoreFrom` the archive, and an `indexer` with only the
+/// credentials (`pod.envFrom`) and no `bucket`, so the slot is seeded from
+/// the archive and never flushed. Deleting that Workspace deletes the
+/// NotebookJob, its Job and pod with it.
+#[derive(CustomResource, Clone, Debug, Deserialize, Serialize, JsonSchema, Default)]
+#[kube(
+    group = "kubimo.aqora.io",
+    version = "v1",
+    kind = "NotebookJob",
+    shortname = "bmonj",
+    selectable = ".spec.workspace",
+    namespaced,
+    status = "NotebookJobStatus",
+    printcolumn = r#"{"name":"Workspace","type":"string","jsonPath":".spec.workspace"}"#,
+    printcolumn = r#"{"name":"Notebook","type":"string","jsonPath":".spec.notebook"}"#,
+    printcolumn = r#"{"name":"Status","type":"string","jsonPath":".status.conditions[0].type"}"#,
+    printcolumn = r#"{"name":"Reason","type":"string","jsonPath":".status.conditions[0].reason"}"#,
+    printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#,
+    validation = notebook_job_name_length(),
+    validation = notebook_job_notebook_path(),
+    validation = notebook_job_immutable(),
+    validation = notebook_job_max_memory_greater_than_min(),
+    validation = notebook_job_max_cpu_greater_than_min(),
+    validation = log_level(),
+)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookJobSpec {
+    /// The Workspace whose notebook runs, from its slot, as its runners see
+    /// it. The NotebookJob becomes its child, and waits for it to be Ready.
+    pub workspace: String,
+    /// The notebook, relative to the workspace root: a `.py` marimo notebook,
+    /// with no empty, `.` or `..` segments (CEL enforced). It runs from the
+    /// workspace root, like a runner's kernel, so its relative paths resolve
+    /// as they do in the editor.
+    #[schemars(length(min = 4, max = 1024))]
+    pub notebook: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<LogLevel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Requirement<StorageQuantity>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<Requirement<CpuQuantity>>,
+    /// The notebook's environment, as on a runner: what it reads with
+    /// `os.environ`. The workspace's `.env` is not loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<Vec<EnvVar>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_from: Option<Vec<EnvFromSource>>,
+    /// Seconds the run may take, from the Job's start: scheduling, mounting
+    /// the workspace and syncing the notebook's environment included. Absent
+    /// means [`NotebookJobSpec::DEFAULT_TIMEOUT_SECS`]. Running out fails the
+    /// NotebookJob with reason `DeadlineExceeded`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 86400))]
+    pub timeout_secs: Option<i64>,
+    /// How many times a failed run is retried, each in a new pod. Absent
+    /// means 0: a notebook's failure is usually deterministic, and the
+    /// creator owns retries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 10))]
+    pub backoff_limit: Option<i32>,
+    /// Hold the Job back until this instant, as on a CacheJob.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_after: Option<DateTime<Utc>>,
+}
+
+impl NotebookJobSpec {
+    /// An hour: room for a cold environment sync plus a sizeable run.
+    pub const DEFAULT_TIMEOUT_SECS: i64 = 3600;
+
+    /// `timeout_secs` with its default resolved.
+    pub fn timeout_secs(&self) -> i64 {
+        self.timeout_secs.unwrap_or(Self::DEFAULT_TIMEOUT_SECS)
+    }
+
+    /// `backoff_limit` with its default resolved.
+    pub fn backoff_limit(&self) -> i32 {
+        self.backoff_limit.unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Display)]
+pub enum NotebookJobField {
+    #[strum(serialize = "metadata.name")]
+    Name,
+    #[strum(serialize = "metadata.namespace")]
+    Namespace,
+    #[strum(serialize = "spec.workspace")]
+    Workspace,
+}
+
+impl ResourceFactory for NotebookJob {
+    fn new(name: &str, spec: Self::Spec) -> Self {
+        Self::new(name, spec)
+    }
+}
+
+impl NotebookJob {
+    /// The run's terminal condition, once it has one.
+    pub fn terminal_condition(&self) -> Option<&Condition> {
+        self.status.as_ref()?.conditions.as_ref()?.iter().find(|c| {
+            c.status == "True"
+                && (c.type_ == crate::conditions::NOTEBOOK_SUCCEEDED
+                    || c.type_ == crate::conditions::NOTEBOOK_FAILED)
+        })
+    }
+
+    /// Whether the run has finished, either way.
+    pub fn is_finished(&self) -> bool {
+        self.terminal_condition().is_some()
+    }
+
+    /// Whether the run finished with every cell run.
+    pub fn succeeded(&self) -> bool {
+        self.terminal_condition()
+            .is_some_and(|c| c.type_ == crate::conditions::NOTEBOOK_SUCCEEDED)
+    }
+}
+
+impl Workspace {
+    pub fn new_notebook_job(&self, name: &str, spec: NotebookJobSpec) -> Result<NotebookJob> {
+        let mut notebook_job = NotebookJob::new(
+            name,
+            NotebookJobSpec {
+                workspace: self.name()?.to_string(),
+                ..spec
+            },
+        );
+        notebook_job
+            .meta_mut()
+            .owner_references
+            .get_or_insert_default()
+            .push(self.static_controller_owner_ref()?);
+        Ok(notebook_job)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BudgetResourceStatus {
@@ -885,6 +1067,7 @@ pub fn all_crds() -> Vec<CustomResourceDefinition> {
         Runner::crd(),
         CacheJob::crd(),
         ImportJob::crd(),
+        NotebookJob::crd(),
         WorkspaceDir::crd(),
         Budget::crd(),
         Pool::crd(),
@@ -1078,6 +1261,133 @@ mod tests {
             crd.contains("\"status\":{}"),
             "no status subresource: {crd}"
         );
+    }
+
+    /// See [`a_partial_spec_serializes_no_nulls`]; the platform builds this
+    /// spec the same way, and the controller applies the status.
+    #[test]
+    fn a_partial_notebook_job_serializes_no_nulls() {
+        let spec = NotebookJobSpec {
+            workspace: "bmow-x".to_string(),
+            notebook: "verify/verifier.py".to_string(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&spec).unwrap();
+        assert!(!json.contains("null"), "spec apply had a null: {json}");
+        assert_eq!(
+            json,
+            r#"{"workspace":"bmow-x","notebook":"verify/verifier.py"}"#
+        );
+        let status = serde_json::to_string(&NotebookJobStatus::default()).unwrap();
+        assert_eq!(status, "{}");
+    }
+
+    #[test]
+    fn notebook_job_defaults_resolve() {
+        let spec = NotebookJobSpec::default();
+        assert_eq!(spec.timeout_secs(), NotebookJobSpec::DEFAULT_TIMEOUT_SECS);
+        assert_eq!(spec.backoff_limit(), 0);
+        let spec = NotebookJobSpec {
+            timeout_secs: Some(60),
+            backoff_limit: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(spec.timeout_secs(), 60);
+        assert_eq!(spec.backoff_limit(), 2);
+    }
+
+    #[test]
+    fn notebook_job_crd_carries_its_rules() {
+        let crd = serde_json::to_value(NotebookJob::crd()).unwrap();
+        let text = crd.to_string();
+        assert!(text.contains("bmonj"));
+        assert!(text.contains("notebook job name must be at most 54 characters"));
+        assert!(text.contains("notebook job notebook must be a relative path to a .py file"));
+        assert!(text.contains("notebook job spec is immutable"));
+        assert!(text.contains("notebook job max memory must be greater than or equal to min"));
+        assert!(text.contains("notebook job max cpu must be greater than or equal to min"));
+        assert!(text.contains("logLevel must be one of"));
+        let version = &crd["spec"]["versions"][0];
+        assert_eq!(version["subresources"]["status"], serde_json::json!({}));
+        let spec = &version["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"];
+        let bound = |field: &str, bound: &str| spec[field][bound].as_f64();
+        assert_eq!(bound("timeoutSecs", "minimum"), Some(1.0));
+        assert_eq!(bound("timeoutSecs", "maximum"), Some(86400.0));
+        assert_eq!(bound("backoffLimit", "minimum"), Some(0.0));
+        assert_eq!(bound("backoffLimit", "maximum"), Some(10.0));
+        // Bounded, so the CEL cost estimate stays within the apiserver's limit.
+        assert_eq!(spec["notebook"]["maxLength"], 1024);
+        let status = &version["schema"]["openAPIV3Schema"]["properties"]["status"]["properties"];
+        for field in ["conditions", "jobName", "startTime", "completionTime"] {
+            assert!(status.get(field).is_some(), "status has no {field}");
+        }
+        let columns: Vec<_> = version["additionalPrinterColumns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|column| column["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            columns,
+            ["Workspace", "Notebook", "Status", "Reason", "Age"]
+        );
+        assert!(
+            all_crds()
+                .iter()
+                .any(|crd| crd.spec.names.kind == "NotebookJob")
+        );
+    }
+
+    #[test]
+    fn a_notebook_job_is_finished_by_its_terminal_condition_only() {
+        use crate::conditions::{NOTEBOOK_FAILED, NOTEBOOK_SUCCEEDED};
+        let condition = |type_: &str, status: &str| Condition {
+            type_: type_.to_string(),
+            status: status.to_string(),
+            reason: "R".to_string(),
+            message: String::new(),
+            last_transition_time: k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                "2026-09-24T12:00:00Z".parse().unwrap(),
+            ),
+            observed_generation: None,
+        };
+        let mut notebook_job = NotebookJob::new("nj", Default::default());
+        assert!(!notebook_job.is_finished());
+        for (conditions, finished, succeeded) in [
+            (vec![], false, false),
+            (vec![condition(NOTEBOOK_SUCCEEDED, "False")], false, false),
+            (vec![condition("Running", "True")], false, false),
+            (vec![condition(NOTEBOOK_SUCCEEDED, "True")], true, true),
+            (vec![condition(NOTEBOOK_FAILED, "True")], true, false),
+        ] {
+            notebook_job.status = Some(NotebookJobStatus {
+                conditions: Some(conditions.clone()),
+                ..Default::default()
+            });
+            assert_eq!(notebook_job.is_finished(), finished, "{conditions:?}");
+            assert_eq!(notebook_job.succeeded(), succeeded, "{conditions:?}");
+        }
+    }
+
+    #[test]
+    fn a_workspace_owns_its_notebook_jobs() {
+        let mut workspace = Workspace::new("bmow-x", Default::default());
+        workspace.metadata.uid = Some("uid-1".to_string());
+        let notebook_job = workspace
+            .new_notebook_job(
+                "nj",
+                NotebookJobSpec {
+                    workspace: "ignored".to_string(),
+                    notebook: "nb.py".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(notebook_job.spec.workspace, "bmow-x");
+        let owner = &notebook_job.metadata.owner_references.as_ref().unwrap()[0];
+        assert_eq!(owner.kind, "Workspace");
+        assert_eq!(owner.uid, "uid-1");
+        assert_eq!(owner.controller, Some(true));
     }
 
     #[test]

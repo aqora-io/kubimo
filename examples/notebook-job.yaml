@@ -1,0 +1,60 @@
+# Runs one notebook of a workspace once, to completion, as a batch Job, and
+# reports the verdict in the NotebookJob's status.
+#
+# Pinned and ephemeral: the notebook runs from a throwaway Workspace restored
+# from a published archive (here the one examples/basic.yaml's workspace
+# writes), whose indexer carries only the credentials and no bucket, so its
+# slot is seeded from the archive and never flushed back anywhere. The
+# workspace's files are also mounted read-only in the run's pod. Deleting the
+# Workspace deletes the NotebookJob, its Job and its pod with it.
+#
+# Wait for the verdict:
+#
+#   kubectl wait notebookjob/run-readme --for=jsonpath='{.status.conditions[0].status}'=True
+#   kubectl get notebookjob/run-readme   # Status: Succeeded or Failed, and the Reason
+#
+# A Failed condition's reason says why (NotebookError, NotebookNotFound,
+# EnvironmentFailed, OOMKilled, DeadlineExceeded, ImagePullFailure, ...) and
+# its message is the run's own summary: the cell, the exception and the line
+# that raised it. The full traceback is in the pod's log
+# (`kubectl logs job/run-readme-notebook`).
+apiVersion: kubimo.aqora.io/v1
+kind: Workspace
+metadata:
+  name: "run-readme-workspace"
+spec:
+  storage:
+    max: "2Gi"
+  restoreFrom:
+    bucket: "bucket"
+    keyPrefix: "workspace/"
+  indexer:
+    pod:
+      envFrom:
+        - secretRef:
+            name: "workspace-s3"
+---
+apiVersion: kubimo.aqora.io/v1
+kind: NotebookJob
+metadata:
+  name: "run-readme"
+spec:
+  workspace: "run-readme-workspace"
+  # Relative to the workspace root, a .py marimo notebook. It runs from the
+  # workspace root, in the environment its PEP 723 header describes.
+  notebook: "readme.py"
+  # What the notebook reads with os.environ, besides KUBIMO_NOTEBOOK_JOB and
+  # KUBIMO_NOTEBOOK, which the controller sets.
+  env:
+    - name: "EXAMPLE"
+      value: "1"
+  memory:
+    min: "512Mi"
+    max: "2Gi"
+  cpu:
+    min: "250m"
+    max: "2"
+  # The run's deadline, environment sync included (default 3600).
+  timeoutSecs: 900
+  # Retries in a new pod (default 0).
+  backoffLimit: 0

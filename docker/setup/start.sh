@@ -13,6 +13,7 @@ log="info"
 host="0.0.0.0"
 port="80"
 origin=""
+notebook=""
 cmd=""
 
 while [[ $# -gt 0 ]]; do
@@ -44,6 +45,11 @@ while [[ $# -gt 0 ]]; do
     ;;
   --origin)
     origin="$2"
+    shift
+    shift
+    ;;
+  --notebook)
+    notebook="$2"
     shift
     shift
     ;;
@@ -251,6 +257,18 @@ elif [[ "$cmd" == "cache" ]]; then
   migrate_workspace
   exec /usr/local/bin/python3 /app/cache.py --include-code --log-level="$log" \
     --backend "$sandbox" "$ws"
+
+# A NotebookJob: run one notebook to completion, exiting non-zero with why in
+# the termination log if a cell raises. No migration: the workspace may be
+# mounted read-only, and the notebook must run exactly as it was published.
+elif [[ "$cmd" == "exec" ]]; then
+  if [ -z "$notebook" ]; then
+    echo "exec needs --notebook" >&2
+    exit 2
+  fi
+  exec /usr/local/bin/python3 /app/kubimo_exec.py --log-level="$log" \
+    --backend "$sandbox" --termination-log=/dev/termination-log \
+    --notebook="$notebook" "$ws"
 
 else
   echo "Unknown command $cmd"
