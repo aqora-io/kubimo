@@ -18,11 +18,11 @@ use crate::validation::{
     import_job_max_memory_greater_than_min, import_job_name_length, import_job_output_path,
     import_job_unique_output_paths, log_level, notebook_job_immutable,
     notebook_job_max_cpu_greater_than_min, notebook_job_max_memory_greater_than_min,
-    notebook_job_name_length, notebook_job_notebook_path, pool_command_not_render,
-    pool_immutable_fields, pool_max_cpu_greater_than_min, pool_max_memory_greater_than_min,
-    pool_name_is_a_service_name, runner_immutable_fields, runner_max_cpu_greater_than_min,
-    runner_max_memory_greater_than_min, workspace_immutable_fields,
-    workspace_restore_from_not_indexer_prefix,
+    notebook_job_module, notebook_job_name_length, notebook_job_notebook_path,
+    pool_command_not_render, pool_immutable_fields, pool_max_cpu_greater_than_min,
+    pool_max_memory_greater_than_min, pool_name_is_a_service_name, runner_immutable_fields,
+    runner_max_cpu_greater_than_min, runner_max_memory_greater_than_min,
+    workspace_immutable_fields, workspace_restore_from_not_indexer_prefix,
 };
 
 use crate::{
@@ -681,11 +681,13 @@ pub struct NotebookJobStatus {
     status = "NotebookJobStatus",
     printcolumn = r#"{"name":"Workspace","type":"string","jsonPath":".spec.workspace"}"#,
     printcolumn = r#"{"name":"Notebook","type":"string","jsonPath":".spec.notebook"}"#,
+    printcolumn = r#"{"name":"Module","type":"string","jsonPath":".spec.module","priority":1}"#,
     printcolumn = r#"{"name":"Status","type":"string","jsonPath":".status.conditions[0].type"}"#,
     printcolumn = r#"{"name":"Reason","type":"string","jsonPath":".status.conditions[0].reason"}"#,
     printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#,
     validation = notebook_job_name_length(),
     validation = notebook_job_notebook_path(),
+    validation = notebook_job_module(),
     validation = notebook_job_immutable(),
     validation = notebook_job_max_memory_greater_than_min(),
     validation = notebook_job_max_cpu_greater_than_min(),
@@ -702,6 +704,17 @@ pub struct NotebookJobSpec {
     /// as they do in the editor.
     #[schemars(length(min = 4, max = 1024))]
     pub notebook: String,
+    /// A Python module to run instead of the notebook, as
+    /// `python -m <module> <notebook>`: in the notebook's environment (synced
+    /// from its PEP 723 header, so the module must be installed there), from
+    /// the workspace root, with the notebook's absolute path as its one
+    /// argument. Its exit is the run's verdict, as a notebook's is; a
+    /// `SystemExit` with a string (`sys.exit("why")`) fails the run with that
+    /// string as its message. Absent, the notebook itself runs as a script.
+    /// A dotted module name (CEL enforced).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 256))]
+    pub module: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_level: Option<LogLevel>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1303,6 +1316,7 @@ mod tests {
         assert!(text.contains("bmonj"));
         assert!(text.contains("notebook job name must be at most 54 characters"));
         assert!(text.contains("notebook job notebook must be a relative path to a .py file"));
+        assert!(text.contains("notebook job module must be a dotted Python module name"));
         assert!(text.contains("notebook job spec is immutable"));
         assert!(text.contains("notebook job max memory must be greater than or equal to min"));
         assert!(text.contains("notebook job max cpu must be greater than or equal to min"));
@@ -1317,6 +1331,7 @@ mod tests {
         assert_eq!(bound("backoffLimit", "maximum"), Some(10.0));
         // Bounded, so the CEL cost estimate stays within the apiserver's limit.
         assert_eq!(spec["notebook"]["maxLength"], 1024);
+        assert_eq!(spec["module"]["maxLength"], 256);
         let status = &version["schema"]["openAPIV3Schema"]["properties"]["status"]["properties"];
         for field in ["conditions", "jobName", "startTime", "completionTime"] {
             assert!(status.get(field).is_some(), "status has no {field}");
@@ -1329,7 +1344,7 @@ mod tests {
             .collect();
         assert_eq!(
             columns,
-            ["Workspace", "Notebook", "Status", "Reason", "Age"]
+            ["Workspace", "Notebook", "Module", "Status", "Reason", "Age"]
         );
         assert!(
             all_crds()

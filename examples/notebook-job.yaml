@@ -43,6 +43,9 @@ spec:
   # Relative to the workspace root, a .py marimo notebook. It runs from the
   # workspace root, in the environment its PEP 723 header describes.
   notebook: "readme.py"
+  # Optional: run `python -m <module> readme.py` in the notebook's environment
+  # instead of the notebook itself.
+  # module: "aqora.competitions.evaluate"
   # What the notebook reads with os.environ, besides KUBIMO_NOTEBOOK_JOB and
   # KUBIMO_NOTEBOOK, which the controller sets.
   env:

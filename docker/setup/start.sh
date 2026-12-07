@@ -14,6 +14,7 @@ host="0.0.0.0"
 port="80"
 origin=""
 notebook=""
+module=""
 cmd=""
 
 while [[ $# -gt 0 ]]; do
@@ -50,6 +51,11 @@ while [[ $# -gt 0 ]]; do
     ;;
   --notebook)
     notebook="$2"
+    shift
+    shift
+    ;;
+  --module)
+    module="$2"
     shift
     shift
     ;;
@@ -258,8 +264,8 @@ elif [[ "$cmd" == "cache" ]]; then
   exec /usr/local/bin/python3 /app/cache.py --include-code --log-level="$log" \
     --backend "$sandbox" "$ws"
 
-# A NotebookJob: run one notebook to completion, exiting non-zero with why in
-# the termination log if a cell raises. No migration: the workspace may be
+# A NotebookJob: run one notebook to completion (or, with --module, that
+# module on it), exiting non-zero with why in the termination log if it fails. No migration: the workspace may be
 # mounted read-only, and the notebook must run exactly as it was published.
 elif [[ "$cmd" == "exec" ]]; then
   if [ -z "$notebook" ]; then
@@ -268,7 +274,7 @@ elif [[ "$cmd" == "exec" ]]; then
   fi
   exec /usr/local/bin/python3 /app/kubimo_exec.py --log-level="$log" \
     --backend "$sandbox" --termination-log=/dev/termination-log \
-    --notebook="$notebook" "$ws"
+    --notebook="$notebook" ${module:+--module="$module"} "$ws"
 
 else
   echo "Unknown command $cmd"

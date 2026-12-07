@@ -79,7 +79,9 @@ def _workspace(tmp_path: Path, files: dict[str, str]) -> Path:
     return root
 
 
-def _run(root: Path, name: str, tmp_path: Path, *, backend="uv", env=None, timeout=300):
+def _run(
+    root: Path, name: str, tmp_path: Path, *, backend="uv", env=None, timeout=300, module=None
+):
     """Run the script as start.sh does; its exit code and termination log."""
     log = tmp_path / "termination-log"
     result = subprocess.run(
@@ -90,6 +92,7 @@ def _run(root: Path, name: str, tmp_path: Path, *, backend="uv", env=None, timeo
             backend,
             f"--termination-log={log}",
             f"--notebook={name}",
+            *([f"--module={module}"] if module else []),
             str(root),
         ],
         capture_output=True,
@@ -226,6 +229,47 @@ def _():
     )
     result, message = _run(root, "nbs/nb.py", tmp_path)
     assert result.returncode == kubimo_exec.EXIT_OK, (result.stderr, message)
+
+
+DRIVER = """
+import sys
+from pathlib import Path
+
+from marimo._ast.load import load_app
+
+path = Path(sys.argv[1])
+assert path.is_absolute() and path.name == "nb.py", sys.argv
+assert Path.cwd().name == "workspace", Path.cwd()
+assert load_app(path) is not None
+mode = Path("mode.txt").read_text().strip()
+if mode == "reject":
+    sys.exit("nb.py: rejected, for a reason of the driver's own")
+if mode == "raise":
+    raise ValueError("driver broke")
+"""
+
+
+@pytest.mark.parametrize(
+    "mode, code, expected",
+    [
+        ("ok", kubimo_exec.EXIT_OK, None),
+        ("reject", kubimo_exec.EXIT_NOTEBOOK_ERROR, "nb.py: rejected, for a reason of the driver's own"),
+        ("raise", kubimo_exec.EXIT_NOTEBOOK_ERROR, "nb.py: driver raised ValueError: driver broke"),
+    ],
+)
+def test_a_module_runs_on_the_notebook_in_its_place(tmp_path, mode, code, expected):
+    # RAISES would fail the run if its cells ran: the module runs instead.
+    root = _workspace(tmp_path, {"nb.py": RAISES, "driver.py": DRIVER, "mode.txt": mode})
+    result, message = _run(root, "nb.py", tmp_path, module="driver")
+    assert result.returncode == code, (result.stderr, message)
+    assert message == expected
+
+
+def test_a_missing_module_fails_the_run(tmp_path):
+    root = _workspace(tmp_path, {"nb.py": PASSES})
+    result, message = _run(root, "nb.py", tmp_path, module="no_such_driver.main")
+    assert result.returncode == kubimo_exec.EXIT_NOTEBOOK_ERROR
+    assert message.startswith("nb.py: cannot run no_such_driver.main"), message
 
 
 def test_a_read_only_workspace_runs_and_is_left_as_it_was(tmp_path):

@@ -190,6 +190,14 @@ pub fn notebook_job_notebook_path() -> Rule {
         .field_path(".spec.notebook")
 }
 
+/// A dotted Python module name, as `python -m` takes it: what start.sh and
+/// the runner script pass on as an argument, so nothing else gets through.
+pub fn notebook_job_module() -> Rule {
+    Rule::new(include_str!("./notebook_job_module.cel"))
+        .message("notebook job module must be a dotted Python module name")
+        .field_path(".spec.module")
+}
+
 /// A run happens once; its Job is never re-created or updated, so an edited
 /// spec would describe something that never happens. The same rule as
 /// [`import_job_immutable`].
@@ -255,6 +263,7 @@ mod tests {
         test_compiles(pool_name_is_a_service_name());
         test_compiles(notebook_job_name_length());
         test_compiles(notebook_job_notebook_path());
+        test_compiles(notebook_job_module());
         test_compiles(notebook_job_immutable());
         test_compiles(notebook_job_max_memory_greater_than_min());
         test_compiles(notebook_job_max_cpu_greater_than_min());
@@ -269,6 +278,33 @@ mod tests {
         )
         .unwrap();
         Program::compile(&rule.rule).unwrap().execute(&ctx).unwrap() == Value::Bool(true)
+    }
+
+    #[test]
+    fn notebook_job_modules_are_dotted_python_names() {
+        let rule = notebook_job_module();
+        assert!(admits_notebook(
+            &rule,
+            serde_json::json!({"notebook": "nb.py"})
+        ));
+        for module in ["aqora", "aqora.competitions.evaluate", "_m.x2"] {
+            assert!(
+                admits_notebook(
+                    &rule,
+                    serde_json::json!({"notebook": "nb.py", "module": module})
+                ),
+                "{module}"
+            );
+        }
+        for module in ["", "-m", "a..b", ".a", "a.", "2a", "a b", "a;rm", "a-b"] {
+            assert!(
+                !admits_notebook(
+                    &rule,
+                    serde_json::json!({"notebook": "nb.py", "module": module})
+                ),
+                "{module:?}"
+            );
+        }
     }
 
     #[test]

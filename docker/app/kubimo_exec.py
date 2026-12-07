@@ -12,6 +12,11 @@ otherwise non-zero with a one-paragraph summary of why (the cell, the exception
 and the line that raised it) in `--termination-log`. The full traceback goes to
 the log as usual.
 
+With `--module`, that Python module runs instead, as `python -m <module>
+<notebook>` in the same environment and directory: for a caller that imports
+the notebook's definitions and drives them itself. A `SystemExit` with a string
+fails the run with that string as its summary.
+
 The notebook is never edited: the workspace may be mounted read-only.
 """
 
@@ -190,7 +195,9 @@ def run_worker(argv, env, cwd: Path, summary_path: Path, name: str) -> None:
     )
 
 
-async def run_notebook(root: Path, notebook: str, backend: str, log_level: str) -> None:
+async def run_notebook(
+    root: Path, notebook: str, backend: str, log_level: str, module: str | None = None
+) -> None:
     path = resolve_notebook(root, notebook)
     with tempfile.TemporaryDirectory(prefix="kubimo-exec-") as scratch:
         summary_path = Path(scratch) / "summary"
@@ -205,9 +212,11 @@ async def run_notebook(root: Path, notebook: str, backend: str, log_level: str) 
             "--log-level",
             log_level,
         ]
+        if module:
+            args.extend(["--module", module])
         logger.info(f"Syncing the environment of {notebook}")
         plan = await plan_launch(path, args, backend, name=notebook)
-        logger.info(f"Running {notebook}")
+        logger.info(f"Running {module} on {notebook}" if module else f"Running {notebook}")
         # From the workspace root, like the runner's kernels and cache.py:
         # relative paths resolve as they do in the live notebook.
         run_worker(plan.argv, plan.env, root.resolve(), summary_path, notebook)
@@ -257,8 +266,37 @@ def describe_failure(app, name: str, error: BaseException) -> str:
     return summary
 
 
-def run_one(path: Path, name: str, summary_path: Path | None) -> int:
-    """Run the notebook at `path` as a script; its exit status."""
+def run_module(module: str, path: Path, name: str, fail) -> int:
+    """Run `module` as `python -m module <path>` would; its exit status."""
+    import importlib.util
+    import runpy
+
+    try:
+        found = importlib.util.find_spec(module) is not None
+    except ImportError:  # a parent package is missing
+        found = False
+    if not found:
+        return fail(f"{name}: cannot run {module}: no such module in the notebook's environment")
+    sys.argv = [module, str(path)]
+    try:
+        runpy.run_module(module, run_name="__main__", alter_sys=True)
+    except SystemExit as error:
+        if error.code is None or error.code == 0:
+            return EXIT_OK
+        if isinstance(error.code, str):
+            # sys.exit("why"): the module's own verdict, as it put it.
+            return fail(error.code)
+        return fail(f"{name}: {module} exited with {error.code!r}")
+    except BaseException as error:  # noqa: BLE001 -- the verdict is ours to give
+        traceback.print_exc()
+        exception = "".join(traceback.format_exception_only(type(error), error)).strip()
+        return fail(f"{name}: {module} raised {exception}")
+    return EXIT_OK
+
+
+def run_one(path: Path, name: str, summary_path: Path | None, module: str | None = None) -> int:
+    """Run the notebook at `path` as a script, or `module` on it; its exit
+    status."""
     from marimo._ast.load import load_app
 
     # As `python notebook.py` would: the notebook's directory first on the
@@ -278,6 +316,9 @@ def run_one(path: Path, name: str, summary_path: Path | None) -> int:
             except OSError:
                 pass
         return EXIT_NOTEBOOK_ERROR
+
+    if module:
+        return run_module(module, path, name, fail)
 
     app = None
     try:
@@ -324,6 +365,10 @@ def main(argv: list[str] | None = None) -> int:
         help="The notebook to run, relative to the workspace root.",
     )
     parser.add_argument(
+        "--module",
+        help="A Python module to run on the notebook instead of the notebook.",
+    )
+    parser.add_argument(
         "--termination-log",
         type=Path,
         help="Where to write why the run failed.",
@@ -337,12 +382,16 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=args.log_level.upper())
 
     if args.one is not None:
-        return run_one(args.one, args.name or args.one.name, args.summary)
+        return run_one(args.one, args.name or args.one.name, args.summary, args.module)
 
     if not args.notebook:
         parser.error("--notebook is required")
     try:
-        asyncio.run(run_notebook(Path(args.root), args.notebook, args.backend, args.log_level))
+        asyncio.run(
+            run_notebook(
+                Path(args.root), args.notebook, args.backend, args.log_level, args.module
+            )
+        )
     except Failed as failure:
         logger.error(f"Failed: {failure}")
         write_termination_log(args.termination_log, str(failure))

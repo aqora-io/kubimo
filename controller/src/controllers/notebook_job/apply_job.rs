@@ -130,7 +130,11 @@ pub(super) fn build_job(
     }
     // `--flag value`, and start.sh takes the value as-is, so a path starting
     // with `-` is still a value.
-    command.extend(cmd!["--notebook", spec.notebook, "exec"]);
+    command.extend(cmd!["--notebook", spec.notebook]);
+    if let Some(module) = spec.module.as_ref() {
+        command.extend(cmd!["--module", module]);
+    }
+    command.push("exec".into());
 
     let mut env = spec.env.clone().unwrap_or_default();
     env.retain(|var| var.name != NOTEBOOK_JOB_ENV && var.name != NOTEBOOK_ENV);
@@ -458,6 +462,26 @@ mod tests {
         assert_eq!(
             container(&job).image.as_deref(),
             Some(Config::test_default().marimo_image.as_str())
+        );
+    }
+
+    #[test]
+    fn a_module_runs_in_place_of_the_notebook() {
+        let job = build(NotebookJobSpec {
+            module: Some("aqora.competitions.evaluate".to_string()),
+            ..spec()
+        });
+        assert_eq!(
+            container(&job).command.as_deref().unwrap(),
+            [
+                "bash",
+                "/setup/start.sh",
+                "--notebook",
+                "verify/verifier.py",
+                "--module",
+                "aqora.competitions.evaluate",
+                "exec"
+            ]
         );
     }
 
