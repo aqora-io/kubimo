@@ -15,14 +15,18 @@ the log as usual.
 With `--module`, that Python module runs instead, as `python -m <module>
 <notebook>` in the same environment and directory: for a caller that imports
 the notebook's definitions and drives them itself. A `SystemExit` with a string
-fails the run with that string as its summary.
+fails the run with that string as its summary. A module may also report a
+transient failure, one a new run may not meet: it writes its summary to the
+file `$KUBIMO_SUMMARY_FILE` names and exits with `EXIT_TRANSIENT` (75,
+`EX_TEMPFAIL`), and the run fails with that status and summary (reason
+TransientError). Only a module gets that status: a notebook's own exit is
+never more than a NotebookError.
 
 The notebook is never edited: the workspace may be mounted read-only.
 """
 
 import argparse
 import asyncio
-import collections
 import logging
 import os
 import random
@@ -50,15 +54,27 @@ EXIT_USAGE = 2
 EXIT_NOT_FOUND = 3
 # Its environment could not be synced: EnvironmentFailed.
 EXIT_ENVIRONMENT = 4
-# Its process was SIGKILLed, which in a pod means the OOM killer: OOMKilled.
-EXIT_KILLED = 128 + signal.SIGKILL
+# With --module, the module reported a transient failure (sysexits'
+# EX_TEMPFAIL): TransientError, which its caller may retry.
+EXIT_TRANSIENT = 75
+# Its process was SIGKILLed while this one lived on, which in a pod means the
+# OOM killer: OOMKilled. 128 + SIGKILL, a literal for the controller's test.
+EXIT_KILLED = 137
+
+# The env var naming the file a module writes its summary to, for a
+# transient failure (or any other it exits with a bare status for).
+SUMMARY_FILE_ENV = "KUBIMO_SUMMARY_FILE"
 
 # kubelet reads at most 4 KiB of a termination message; the controller keeps
 # this much of it (MAX_MESSAGE_LEN in its notebook_job/apply_status.rs).
 _MAX_SUMMARY = 2048
 # Lines of the notebook process's stderr kept for a summary when it died
-# without writing one.
+# without writing one, out of at most this many of its last bytes.
 _STDERR_TAIL = 20
+_STDERR_TAIL_BYTES = 8192
+# How much of the child's stderr is forwarded at a time: whatever is there,
+# up to this, newline or not (a progress bar redraws with `\r` alone).
+_FORWARD_CHUNK = 65536
 # Seconds before the one retry of a failed environment sync, picked at random:
 # a runner pod may be syncing the same environment.
 _RETRY_DELAY = (1, 5)
@@ -139,19 +155,43 @@ async def plan_launch(path: Path, args: list[str], backend: str, *, name: str):
     return backends.launch(environment, args, backend=backend, overlay=runtime_overlay())
 
 
-def _forward(stream, sink, tail: collections.deque):
-    """Copy the child's stderr to ours line by line, keeping its tail."""
-    for line in iter(stream.readline, b""):
-        sink.write(line)
+class _Tail:
+    """The last `limit` bytes written to it."""
+
+    def __init__(self, limit: int = _STDERR_TAIL_BYTES):
+        self.limit = limit
+        self.data = bytearray()
+
+    def append(self, chunk: bytes) -> None:
+        self.data += chunk
+        if len(self.data) > self.limit:
+            del self.data[: len(self.data) - self.limit]
+
+    def text(self) -> str:
+        return _tail(self.data.decode("utf-8", errors="replace"))
+
+
+def _forward(stream, sink, tail: _Tail):
+    """Copy the child's stderr to ours as it comes, in chunks of whatever is
+    there (never waiting for a newline that may not come), keeping a
+    byte-bounded tail."""
+    while chunk := stream.read1(_FORWARD_CHUNK):
+        sink.write(chunk)
         sink.flush()
-        tail.append(line.decode("utf-8", errors="replace"))
+        tail.append(chunk)
     stream.close()
 
 
-def run_worker(argv, env, cwd: Path, summary_path: Path, name: str) -> None:
+def run_worker(
+    argv, env, cwd: Path, summary_path: Path, name: str, module: str | None = None
+) -> None:
     """Run the worker; return if it succeeded, else raise `Failed` with the
-    summary it wrote, or with what its exit says when it wrote none."""
-    tail = collections.deque(maxlen=_STDERR_TAIL)
+    summary it wrote, or with what its exit says when it wrote none.
+
+    With a module, its stderr never becomes the summary (it may have printed
+    anything there; the log has it all), and its `EXIT_TRANSIENT` is the
+    run's."""
+    tail = _Tail()
     process = subprocess.Popen(
         list(argv),
         env=dict(env),
@@ -171,6 +211,7 @@ def run_worker(argv, env, cwd: Path, summary_path: Path, name: str) -> None:
         summary = summary_path.read_text(encoding="utf-8").strip()
     except OSError:
         summary = ""
+    stderr_tail = "" if module else f"\n{tail.text()}"
     if returncode < 0:
         signum = -returncode
         try:
@@ -186,12 +227,17 @@ def run_worker(argv, env, cwd: Path, summary_path: Path, name: str) -> None:
             )
         raise Failed(
             EXIT_NOTEBOOK_ERROR,
-            summary or f"{name}: its process was killed by {signame}\n{_tail(''.join(tail))}",
+            summary or f"{name}: its process was killed by {signame}{stderr_tail}",
+        )
+    if module and returncode == EXIT_TRANSIENT:
+        raise Failed(
+            EXIT_TRANSIENT,
+            summary or f"{name}: {module} reported a transient failure",
         )
     # Whatever the code: only the parent's own exits name other verdicts.
     raise Failed(
         EXIT_NOTEBOOK_ERROR,
-        summary or f"{name}: exited with code {returncode}\n{_tail(''.join(tail))}",
+        summary or f"{name}: exited with code {returncode}{stderr_tail}",
     )
 
 
@@ -219,7 +265,7 @@ async def run_notebook(
         logger.info(f"Running {module} on {notebook}" if module else f"Running {notebook}")
         # From the workspace root, like the runner's kernels and cache.py:
         # relative paths resolve as they do in the live notebook.
-        run_worker(plan.argv, plan.env, root.resolve(), summary_path, notebook)
+        run_worker(plan.argv, plan.env, root.resolve(), summary_path, notebook, module)
     logger.info(f"Ran {notebook}")
 
 
@@ -266,8 +312,13 @@ def describe_failure(app, name: str, error: BaseException) -> str:
     return summary
 
 
-def run_module(module: str, path: Path, name: str, fail) -> int:
-    """Run `module` as `python -m module <path>` would; its exit status."""
+def run_module(
+    module: str, path: Path, name: str, fail, summary_path: Path | None = None
+) -> int:
+    """Run `module` as `python -m module <path>` would; its exit status.
+
+    It finds the summary file in `$KUBIMO_SUMMARY_FILE`, for a failure it
+    exits with a bare status for (`EXIT_TRANSIENT`)."""
     import importlib.util
     import runpy
 
@@ -278,11 +329,16 @@ def run_module(module: str, path: Path, name: str, fail) -> int:
     if not found:
         return fail(f"{name}: cannot run {module}: no such module in the notebook's environment")
     sys.argv = [module, str(path)]
+    if summary_path is not None:
+        os.environ[SUMMARY_FILE_ENV] = str(summary_path)
     try:
         runpy.run_module(module, run_name="__main__", alter_sys=True)
     except SystemExit as error:
         if error.code is None or error.code == 0:
             return EXIT_OK
+        if error.code == EXIT_TRANSIENT:
+            # The module's summary, if it wrote one, stands as written.
+            return EXIT_TRANSIENT
         if isinstance(error.code, str):
             # sys.exit("why"): the module's own verdict, as it put it.
             return fail(error.code)
@@ -318,7 +374,7 @@ def run_one(path: Path, name: str, summary_path: Path | None, module: str | None
         return EXIT_NOTEBOOK_ERROR
 
     if module:
-        return run_module(module, path, name, fail)
+        return run_module(module, path, name, fail, summary_path)
 
     app = None
     try:

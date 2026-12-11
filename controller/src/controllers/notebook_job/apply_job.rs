@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use kubimo::conditions::NOTEBOOK_JOB_REJECTED;
-use kubimo::k8s_openapi::api::batch::v1::{Job, JobSpec};
+use kubimo::k8s_openapi::api::batch::v1::{
+    Job, JobSpec, PodFailurePolicy, PodFailurePolicyOnPodConditionsPattern, PodFailurePolicyRule,
+};
 use kubimo::k8s_openapi::api::core::v1::{
     Container, EnvVar, PodSpec, PodTemplateSpec, Volume, VolumeMount,
 };
@@ -35,10 +37,17 @@ pub(super) const NOTEBOOK_JOB_ENV: &str = "KUBIMO_NOTEBOOK_JOB";
 pub(super) const NOTEBOOK_ENV: &str = "KUBIMO_NOTEBOOK";
 
 /// The exit statuses of `/app/kubimo_exec.py` (its `EXIT_*`), which name a
-/// Failed reason. A contract: keep both sides in step.
+/// Failed reason. A contract: keep both sides in step (a test below reads the
+/// script's own values).
 pub(super) const EXIT_NOT_FOUND: i32 = 3;
 pub(super) const EXIT_ENVIRONMENT: i32 = 4;
+/// `EX_TEMPFAIL`: a module's transient failure (module mode only).
+pub(super) const EXIT_TRANSIENT: i32 = 75;
 pub(super) const EXIT_KILLED: i32 = 128 + 9;
+
+/// The pod condition Kubernetes sets on a pod it is taking away (evicting,
+/// preempting, deleting with its node): the Job ignores such a failure.
+pub(super) const DISRUPTION_TARGET: &str = "DisruptionTarget";
 
 /// Suffixed so it cannot share a name with the Job of a CacheJob or an
 /// ImportJob created under the same resource name.
@@ -66,6 +75,7 @@ impl NotebookJobReconciler {
         ctx: &Context,
         notebook_job: &NotebookJob,
         workspace: &Workspace,
+        deadline_secs: i64,
     ) -> Result<AppliedJob, kubimo::Error> {
         let namespace = notebook_job.require_namespace()?;
         let name = job_name(notebook_job.name()?);
@@ -94,7 +104,12 @@ impl NotebookJobReconciler {
         }
 
         match jobs
-            .patch(&build_job(&ctx.config, notebook_job, workspace)?)
+            .patch(&build_job(
+                &ctx.config,
+                notebook_job,
+                workspace,
+                deadline_secs,
+            )?)
             .await
         {
             Ok(job) => Ok(AppliedJob::Job(Box::new(job))),
@@ -113,11 +128,13 @@ impl NotebookJobReconciler {
 }
 
 /// The Job running the notebook: one container on the marimo image, in the
-/// workspace's sandbox backend, co-located with the workspace's slot.
+/// workspace's sandbox backend, co-located with the workspace's slot, with
+/// `deadline_secs` to finish in (what is left of `spec.timeoutSecs`).
 pub(super) fn build_job(
     config: &Config,
     notebook_job: &NotebookJob,
     workspace: &Workspace,
+    deadline_secs: i64,
 ) -> Result<Job, kubimo::Error> {
     let namespace = notebook_job.require_namespace()?;
     let name = notebook_job.name()?;
@@ -187,9 +204,11 @@ pub(super) fn build_job(
                 ..Default::default()
             },
         ]),
-        // kubimo_exec.py writes the verdict there; a run that died before it
-        // could (the script itself killed) still says why, from its log.
-        termination_message_policy: Some("FallbackToLogsOnError".into()),
+        // kubimo_exec.py writes the verdict there, and nothing else ever
+        // becomes the message: never a log tail, which may hold whatever the
+        // notebook printed. A run that died without a verdict is classified
+        // from its exit and its pod.
+        termination_message_policy: Some("File".into()),
         ..Default::default()
     };
 
@@ -227,8 +246,22 @@ pub(super) fn build_job(
         },
         spec: Some(JobSpec {
             backoff_limit: Some(spec.backoff_limit()),
-            // Bounds the whole run, a pod stuck Pending included.
-            active_deadline_seconds: Some(spec.timeout_secs()),
+            // A pod Kubernetes takes away (evicted, preempted, its node
+            // drained or lost) failed for nothing the notebook did: a new pod
+            // runs it, and it does not count against the backoff limit. Needs
+            // the restart policy Never, which the pod has.
+            pod_failure_policy: Some(PodFailurePolicy {
+                rules: vec![PodFailurePolicyRule {
+                    action: "Ignore".into(),
+                    on_pod_conditions: Some(vec![PodFailurePolicyOnPodConditionsPattern {
+                        type_: DISRUPTION_TARGET.into(),
+                        status: Some("True".into()),
+                    }]),
+                    on_exit_codes: None,
+                }],
+            }),
+            // Bounds the whole run, a pod stuck Pending or replaced included.
+            active_deadline_seconds: Some(deadline_secs),
             template: PodTemplateSpec {
                 metadata: Some(ObjectMeta {
                     labels: Some(workspace_affinity::workspace_label_map(workspace_name)),
@@ -307,10 +340,12 @@ mod tests {
     }
 
     fn build(spec: NotebookJobSpec) -> Job {
+        let deadline = spec.timeout_secs();
         build_job(
             &Config::test_default(),
             &notebook_job(spec),
             &workspace(None),
+            deadline,
         )
         .unwrap()
     }
@@ -411,7 +446,7 @@ mod tests {
         );
         assert_eq!(
             container.termination_message_policy.as_deref(),
-            Some("FallbackToLogsOnError")
+            Some("File")
         );
     }
 
@@ -546,6 +581,7 @@ mod tests {
                 &Config::test_default(),
                 &notebook_job(spec()),
                 &workspace(python_runtime),
+                60,
             )
             .unwrap();
             assert_eq!(
@@ -554,5 +590,57 @@ mod tests {
                 "{python_runtime:?}"
             );
         }
+    }
+    #[test]
+    fn the_job_gets_the_deadline_it_is_given() {
+        let job = build_job(
+            &Config::test_default(),
+            &notebook_job(spec()),
+            &workspace(None),
+            1234,
+        )
+        .unwrap();
+        assert_eq!(
+            job.spec.as_ref().unwrap().active_deadline_seconds,
+            Some(1234)
+        );
+    }
+
+    /// An eviction or preemption gets a new pod, and does not use up the
+    /// backoff limit.
+    #[test]
+    fn a_disrupted_pod_is_ignored_by_the_job() {
+        let job = build(spec());
+        let job_spec = job.spec.as_ref().unwrap();
+        let rules = &job_spec.pod_failure_policy.as_ref().unwrap().rules;
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].action, "Ignore");
+        let conditions = rules[0].on_pod_conditions.as_deref().unwrap();
+        assert_eq!(conditions[0].type_, DISRUPTION_TARGET);
+        assert_eq!(conditions[0].status.as_deref(), Some("True"));
+        // A pod failure policy needs it.
+        assert_eq!(pod_spec(&job).restart_policy.as_deref(), Some("Never"));
+    }
+
+    /// The exit statuses here are kubimo_exec.py's own: read them from the
+    /// script, so neither side changes without the other.
+    #[test]
+    fn the_exit_statuses_match_kubimo_exec() {
+        let script = include_str!("../../../../docker/app/kubimo_exec.py");
+        let value = |name: &str| -> i32 {
+            let prefix = format!("{name} = ");
+            let line = script
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("{name} not in kubimo_exec.py"));
+            let value = line[prefix.len()..].split('#').next().unwrap().trim();
+            value
+                .parse()
+                .unwrap_or_else(|_| panic!("{name} = {value:?} is not a literal"))
+        };
+        assert_eq!(value("EXIT_NOT_FOUND"), EXIT_NOT_FOUND);
+        assert_eq!(value("EXIT_ENVIRONMENT"), EXIT_ENVIRONMENT);
+        assert_eq!(value("EXIT_TRANSIENT"), EXIT_TRANSIENT);
+        assert_eq!(value("EXIT_KILLED"), EXIT_KILLED);
     }
 }

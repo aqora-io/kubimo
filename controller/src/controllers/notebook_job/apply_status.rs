@@ -2,11 +2,12 @@ use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use kubimo::conditions::{
     NOTEBOOK_COMPLETED, NOTEBOOK_CONTAINER_CONFIG_ERROR, NOTEBOOK_DEADLINE_EXCEEDED,
-    NOTEBOOK_ENVIRONMENT_FAILED, NOTEBOOK_ERROR, NOTEBOOK_FAILED, NOTEBOOK_IMAGE_PULL_FAILED,
-    NOTEBOOK_NOT_FOUND, NOTEBOOK_OOM_KILLED, NOTEBOOK_SUCCEEDED,
+    NOTEBOOK_DISRUPTED, NOTEBOOK_ENVIRONMENT_FAILED, NOTEBOOK_ERROR, NOTEBOOK_FAILED,
+    NOTEBOOK_IMAGE_PULL_FAILED, NOTEBOOK_NOT_FOUND, NOTEBOOK_NOT_STARTED, NOTEBOOK_OOM_KILLED,
+    NOTEBOOK_SUCCEEDED, NOTEBOOK_TRANSIENT_ERROR,
 };
 use kubimo::k8s_openapi::api::batch::v1::{Job, JobCondition};
-use kubimo::k8s_openapi::api::core::v1::Pod;
+use kubimo::k8s_openapi::api::core::v1::{ContainerStateTerminated, ContainerStatus, Pod};
 use kubimo::k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kubimo::k8s_openapi::jiff::Timestamp;
 use kubimo::kube::api::DeleteParams;
@@ -15,11 +16,14 @@ use kubimo::{FilterParams, NotebookJob, NotebookJobStatus, prelude::*};
 use crate::context::Context;
 
 use super::NotebookJobReconciler;
-use super::apply_job::{EXIT_ENVIRONMENT, EXIT_KILLED, EXIT_NOT_FOUND, NOTEBOOK_CONTAINER};
+use super::apply_job::{
+    DISRUPTION_TARGET, EXIT_ENVIRONMENT, EXIT_KILLED, EXIT_NOT_FOUND, EXIT_TRANSIENT,
+    NOTEBOOK_CONTAINER,
+};
 
 /// How much of a failure's message the condition carries: what
-/// `kubimo_exec.py` writes at most, so its summary arrives whole; a log tail
-/// (`FallbackToLogsOnError`) or a Kubernetes message is cut there too.
+/// `kubimo_exec.py` writes at most, so its summary arrives whole; a
+/// Kubernetes message is cut there too.
 pub(super) const MAX_MESSAGE_LEN: usize = 2048;
 
 /// How long a pod may wait on its image before the run fails, rather than at
@@ -31,6 +35,13 @@ const IMAGE_PULL_GRACE_SECS: i64 = 300;
 /// can land a moment later.
 const CONFIG_GRACE_SECS: i64 = 60;
 
+/// How long a pod may take to start its container at all (be scheduled, have
+/// its slot mounted and restored, its image pulled and its container created)
+/// before the run fails as [`NOTEBOOK_NOT_STARTED`] rather than at its
+/// deadline: a big workspace restored on a cold node takes minutes, a pod
+/// that fits no node or a volume that does not mount never comes.
+const NOT_STARTED_GRACE_SECS: i64 = 600;
+
 const IMAGE_PULL_REASONS: &[&str] = &[
     "ErrImagePull",
     "ImagePullBackOff",
@@ -38,6 +49,30 @@ const IMAGE_PULL_REASONS: &[&str] = &[
     "ErrImageNeverPull",
 ];
 const CONFIG_REASONS: &[&str] = &["CreateContainerConfigError", "CreateContainerError"];
+
+/// A container's terminated reasons that say it never ran: the runtime could
+/// not start it (a mount it refuses, say).
+const START_FAILED_REASONS: &[&str] = &["StartError", "ContainerCannotRun"];
+
+/// kubelet's terminated reason for a container it lost track of, its pod
+/// deleted with its node, say.
+const CONTAINER_STATUS_UNKNOWN: &str = "ContainerStatusUnknown";
+
+/// The runtime's terminated reason for a container the OOM killer hit.
+const OOM_KILLED: &str = "OOMKilled";
+
+/// Pod reasons (`status.reason`) that say the pod was taken away from its
+/// node: evicted (node pressure, the Eviction API), preempted, lost with its
+/// node, or ended by a node shutdown.
+const DISRUPTED_POD_REASONS: &[&str] = &[
+    "Evicted",
+    "Preempting",
+    "NodeLost",
+    "Shutdown",
+    "NodeShutdown",
+    "Terminated",
+    "UnexpectedAdmissionError",
+];
 
 /// The Job's `Complete` or `Failed` condition. `None` while the Job is still
 /// pending or running — including the `SuccessCriteriaMet` / `FailureTarget`
@@ -54,83 +89,214 @@ fn job_outcome(job: &Job) -> Option<&JobCondition> {
         })
 }
 
-/// Why the notebook container cannot start, with the grace it gets: an image
-/// that does not pull, or a configuration kubelet refuses.
-fn waiting_cause(pod: &Pod) -> Option<(&'static str, String, i64)> {
-    let status = pod.status.as_ref()?;
-    status
+fn notebook_container(pod: &Pod) -> Option<&ContainerStatus> {
+    pod.status
+        .as_ref()?
         .container_statuses
         .iter()
         .flatten()
-        .find_map(|container| {
-            let waiting = container.state.as_ref()?.waiting.as_ref()?;
-            let reason = waiting.reason.as_deref()?;
-            let (ours, grace) = if IMAGE_PULL_REASONS.contains(&reason) {
-                (NOTEBOOK_IMAGE_PULL_FAILED, IMAGE_PULL_GRACE_SECS)
-            } else if CONFIG_REASONS.contains(&reason) {
-                (NOTEBOOK_CONTAINER_CONFIG_ERROR, CONFIG_GRACE_SECS)
-            } else {
-                return None;
-            };
-            let message = waiting
-                .message
-                .clone()
-                .filter(|message| !message.trim().is_empty())
-                .unwrap_or_else(|| reason.to_string());
-            Some((ours, message, grace))
-        })
+        .find(|container| container.name == NOTEBOOK_CONTAINER)
 }
 
-/// Why the run's pod failed: the notebook container's exit, read through
-/// `kubimo_exec.py`'s exit statuses, with its termination message; or why it
-/// never started; or else the pod's own status, as when it was evicted.
+fn non_empty(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|text| !text.is_empty())
+}
+
+/// Why the notebook container cannot start, with the grace it gets: an image
+/// that does not pull, a configuration kubelet refuses, or else anything that
+/// keeps it from ever starting.
+fn waiting_cause(pod: &Pod) -> Option<(&'static str, String, i64)> {
+    let container = notebook_container(pod);
+    let waiting = container
+        .and_then(|container| container.state.as_ref())
+        .and_then(|state| state.waiting.as_ref());
+    if let Some(waiting) = waiting
+        && let Some(reason) = waiting.reason.as_deref()
+    {
+        let ours = if IMAGE_PULL_REASONS.contains(&reason) {
+            Some((NOTEBOOK_IMAGE_PULL_FAILED, IMAGE_PULL_GRACE_SECS))
+        } else if CONFIG_REASONS.contains(&reason) {
+            Some((NOTEBOOK_CONTAINER_CONFIG_ERROR, CONFIG_GRACE_SECS))
+        } else {
+            None
+        };
+        if let Some((ours, grace)) = ours {
+            let message = non_empty(waiting.message.as_deref()).unwrap_or(reason);
+            return Some((ours, message.to_string(), grace));
+        }
+    }
+    never_started(pod).map(|message| (NOTEBOOK_NOT_STARTED, message, NOT_STARTED_GRACE_SECS))
+}
+
+/// Why the notebook container has never started, if it has not: still
+/// unscheduled, or waiting on its volumes or its creation. `None` once it
+/// ran, even briefly.
+fn never_started(pod: &Pod) -> Option<String> {
+    let status = pod.status.as_ref()?;
+    let container = notebook_container(pod);
+    let state = container.and_then(|container| container.state.as_ref());
+    let last_state = container.and_then(|container| container.last_state.as_ref());
+    let ran = [state, last_state]
+        .into_iter()
+        .flatten()
+        .any(|state| state.running.is_some() || state.terminated.is_some());
+    if ran {
+        return None;
+    }
+    let unscheduled = status
+        .conditions
+        .iter()
+        .flatten()
+        .find(|condition| condition.type_ == "PodScheduled" && condition.status == "False");
+    if let Some(condition) = unscheduled {
+        let message = non_empty(condition.message.as_deref())
+            .or(non_empty(condition.reason.as_deref()))
+            .unwrap_or("Unschedulable");
+        return Some(format!("the pod was not scheduled: {message}"));
+    }
+    let waiting = state.and_then(|state| state.waiting.as_ref());
+    let message = waiting
+        .and_then(|waiting| {
+            let reason = non_empty(waiting.reason.as_deref());
+            match (reason, non_empty(waiting.message.as_deref())) {
+                (Some(reason), Some(message)) => Some(format!("{reason}: {message}")),
+                (reason, message) => reason.or(message).map(str::to_string),
+            }
+        })
+        .or_else(|| non_empty(status.phase.as_deref()).map(str::to_string))
+        .unwrap_or_else(|| "Pending".to_string());
+    Some(format!(
+        "the notebook's container did not start ({message}); its pod's events say why"
+    ))
+}
+
+/// Why the pod was taken away, if it was: a `DisruptionTarget` condition, a
+/// pod reason such as `Evicted`, or a container kubelet lost.
+fn disruption(pod: &Pod) -> Option<String> {
+    let status = pod.status.as_ref()?;
+    let message = |reason: Option<&str>, message: Option<&str>, fallback: &str| match (
+        non_empty(reason),
+        non_empty(message),
+    ) {
+        (Some(reason), Some(message)) => format!("{reason}: {message}"),
+        (reason, message) => reason.or(message).unwrap_or(fallback).to_string(),
+    };
+    if let Some(reason) = non_empty(status.reason.as_deref())
+        && DISRUPTED_POD_REASONS.contains(&reason)
+    {
+        return Some(message(Some(reason), status.message.as_deref(), reason));
+    }
+    if let Some(condition) = status
+        .conditions
+        .iter()
+        .flatten()
+        .find(|condition| condition.type_ == DISRUPTION_TARGET && condition.status == "True")
+    {
+        return Some(message(
+            condition.reason.as_deref(),
+            condition.message.as_deref(),
+            DISRUPTION_TARGET,
+        ));
+    }
+    let terminated = notebook_container(pod)
+        .and_then(|container| container.state.as_ref())
+        .and_then(|state| state.terminated.as_ref())
+        .filter(|terminated| terminated.reason.as_deref() == Some(CONTAINER_STATUS_UNKNOWN))?;
+    Some(message(
+        Some(CONTAINER_STATUS_UNKNOWN),
+        terminated.message.as_deref(),
+        CONTAINER_STATUS_UNKNOWN,
+    ))
+}
+
+/// The reason `kubimo_exec.py`'s exit status names.
+fn exit_reason(exit_code: i32) -> &'static str {
+    match exit_code {
+        EXIT_KILLED => NOTEBOOK_OOM_KILLED,
+        EXIT_NOT_FOUND => NOTEBOOK_NOT_FOUND,
+        EXIT_ENVIRONMENT => NOTEBOOK_ENVIRONMENT_FAILED,
+        EXIT_TRANSIENT => NOTEBOOK_TRANSIENT_ERROR,
+        _ => NOTEBOOK_ERROR,
+    }
+}
+
+/// Why the run's pod failed. In order:
+///
+/// - the runtime says its container ran out of memory: `OOMKilled`;
+/// - the runtime could not start its container: `NotStarted`;
+/// - `kubimo_exec.py` gave its verdict (an exit status with a termination
+///   message, which only it writes: the policy is `File`): the reason its
+///   exit status names, with its message;
+/// - the pod was taken away (evicted, preempted, its node lost or shut
+///   down), or its container killed by a signal without a word: `Disrupted`;
+/// - any other exit, by its status;
+/// - it never started (see [`waiting_cause`]);
+/// - else the pod's own reason and message.
 pub(super) fn failure_cause(pod: &Pod) -> Option<(String, String)> {
     let status = pod.status.as_ref()?;
-    for container in status.container_statuses.iter().flatten() {
-        if container.name != NOTEBOOK_CONTAINER {
-            continue;
-        }
-        let Some(terminated) = container
-            .state
-            .as_ref()
-            .and_then(|state| state.terminated.as_ref())
-        else {
-            continue;
-        };
+    let terminated = notebook_container(pod)
+        .and_then(|container| container.state.as_ref())
+        .and_then(|state| state.terminated.as_ref())
+        .filter(|terminated| terminated.exit_code != 0);
+    if let Some(terminated) = terminated
+        && let Some(cause) = container_verdict(terminated)
+    {
+        return Some(cause);
+    }
+    if let Some(message) = disruption(pod) {
+        return Some((NOTEBOOK_DISRUPTED.to_string(), message));
+    }
+    if let Some(terminated) = terminated {
         let exit_code = terminated.exit_code;
-        if exit_code == 0 {
-            continue;
+        // Killed from outside the container: a node drain's SIGKILL, say.
+        // kubimo_exec.py never exits past 128 without a word, but for
+        // EXIT_KILLED, which comes with one.
+        if exit_code > 128 {
+            return Some((
+                NOTEBOOK_DISRUPTED.to_string(),
+                format!("the run's container was killed (exit code {exit_code}) without a verdict"),
+            ));
         }
-        let message = terminated.message.as_deref().unwrap_or_default().trim();
-        let oom = terminated.reason.as_deref() == Some("OOMKilled") || exit_code == EXIT_KILLED;
-        let reason = if oom {
-            NOTEBOOK_OOM_KILLED
-        } else if exit_code == EXIT_NOT_FOUND {
-            NOTEBOOK_NOT_FOUND
-        } else if exit_code == EXIT_ENVIRONMENT {
-            NOTEBOOK_ENVIRONMENT_FAILED
-        } else {
-            NOTEBOOK_ERROR
-        };
-        let message = match message {
-            "" if oom => "the run was killed for exceeding its memory limit".to_string(),
-            "" => format!("the run exited with code {exit_code}"),
-            message => message.to_string(),
-        };
-        return Some((reason.to_string(), message));
+        return Some((
+            exit_reason(exit_code).to_string(),
+            format!("the run exited with code {exit_code}"),
+        ));
     }
     if let Some((reason, message, _)) = waiting_cause(pod) {
         return Some((reason.to_string(), message));
     }
-    let message = status
-        .message
-        .as_deref()
-        .filter(|message| !message.is_empty())?;
-    let reason = status
-        .reason
-        .as_deref()
-        .filter(|reason| !reason.is_empty())?;
+    let message = non_empty(status.message.as_deref())?;
+    let reason = non_empty(status.reason.as_deref())?;
     Some((reason.to_string(), message.to_string()))
+}
+
+/// The cause a terminated container gives on its own word: the runtime's
+/// (out of memory, never started) or `kubimo_exec.py`'s (an exit status with
+/// a termination message). `None` when it gave none, or was lost.
+fn container_verdict(terminated: &ContainerStateTerminated) -> Option<(String, String)> {
+    let message = non_empty(terminated.message.as_deref());
+    match terminated.reason.as_deref() {
+        Some(OOM_KILLED) => {
+            let message = message
+                .unwrap_or("the run was killed for exceeding its memory limit")
+                .to_string();
+            return Some((NOTEBOOK_OOM_KILLED.to_string(), message));
+        }
+        Some(CONTAINER_STATUS_UNKNOWN) => return None,
+        Some(reason) if START_FAILED_REASONS.contains(&reason) => {
+            let message = message.unwrap_or(reason).to_string();
+            return Some((
+                NOTEBOOK_NOT_STARTED.to_string(),
+                format!("the notebook's container could not start: {message}"),
+            ));
+        }
+        _ => {}
+    }
+    let message = message?;
+    Some((
+        exit_reason(terminated.exit_code).to_string(),
+        message.to_string(),
+    ))
 }
 
 /// The Job's terminal condition, as the NotebookJob reports it. `None` while
@@ -190,6 +356,16 @@ pub(super) fn stuck_condition(
     now: Timestamp,
     generation: Option<i64>,
 ) -> Option<Condition> {
+    // A pod on its way out is replaced (a disruption the Job ignores) or
+    // reported with the Job's outcome.
+    let finished = pod
+        .status
+        .as_ref()
+        .and_then(|status| status.phase.as_deref())
+        .is_some_and(|phase| phase == "Succeeded" || phase == "Failed");
+    if finished || pod.metadata.deletion_timestamp.is_some() {
+        return None;
+    }
     let (reason, message, grace) = waiting_cause(pod)?;
     let created = pod.metadata.creation_timestamp.as_ref()?.0;
     if now.as_second() - created.as_second() < grace {
@@ -376,7 +552,7 @@ mod tests {
     use super::*;
     use kubimo::k8s_openapi::api::batch::v1::{JobCondition, JobStatus};
     use kubimo::k8s_openapi::api::core::v1::{
-        ContainerState, ContainerStateTerminated, ContainerStateWaiting, ContainerStatus, PodStatus,
+        ContainerState, ContainerStateRunning, ContainerStateWaiting, PodCondition, PodStatus,
     };
     use kubimo::kube::api::ObjectMeta;
 
@@ -493,6 +669,7 @@ mod tests {
             (EXIT_NOT_FOUND, None, NOTEBOOK_NOT_FOUND),
             (EXIT_ENVIRONMENT, None, NOTEBOOK_ENVIRONMENT_FAILED),
             (EXIT_KILLED, None, NOTEBOOK_OOM_KILLED),
+            (EXIT_TRANSIENT, None, NOTEBOOK_TRANSIENT_ERROR),
             (1, Some("OOMKilled"), NOTEBOOK_OOM_KILLED),
         ] {
             let pod = terminated(
@@ -542,6 +719,14 @@ mod tests {
         let condition = terminal_condition(&job, Some(&pod), None).unwrap();
         assert_eq!(condition.reason, NOTEBOOK_IMAGE_PULL_FAILED);
         assert_eq!(condition.message, "Back-off pulling image \"x\"");
+        let pod = waiting("ContainerCreating", None);
+        let condition = terminal_condition(&job, Some(&pod), None).unwrap();
+        assert_eq!(condition.reason, NOTEBOOK_NOT_STARTED);
+        assert!(
+            condition.message.contains("ContainerCreating"),
+            "{}",
+            condition.message
+        );
     }
 
     #[test]
@@ -552,11 +737,119 @@ mod tests {
         status.reason = Some("Evicted".to_string());
         status.message = Some("ephemeral local storage usage exceeds 1Gi".to_string());
         let condition = terminal_condition(&failed_job(), Some(&pod), None).unwrap();
-        assert_eq!(condition.reason, "Evicted");
+        assert_eq!(condition.reason, NOTEBOOK_DISRUPTED);
         assert_eq!(
             condition.message,
-            "ephemeral local storage usage exceeds 1Gi"
+            "Evicted: ephemeral local storage usage exceeds 1Gi"
         );
+    }
+
+    fn evicted(mut pod: Pod) -> Pod {
+        let status = pod.status.as_mut().unwrap();
+        status.phase = Some("Failed".to_string());
+        status.reason = Some("Evicted".to_string());
+        status.message = Some("The node was low on resource: memory.".to_string());
+        pod
+    }
+
+    fn disruption_target(mut pod: Pod) -> Pod {
+        let status = pod.status.as_mut().unwrap();
+        status.conditions = Some(vec![PodCondition {
+            type_: DISRUPTION_TARGET.to_string(),
+            status: "True".to_string(),
+            reason: Some("PreemptionByScheduler".to_string()),
+            message: Some(
+                "default-scheduler: preempting to accommodate a higher priority pod".to_string(),
+            ),
+            ..Default::default()
+        }]);
+        pod
+    }
+
+    /// An evicted pod's container is killed with it: the eviction is the
+    /// cause, never the memory, whatever the exit.
+    #[test]
+    fn an_eviction_is_a_disruption_whatever_the_container_says() {
+        for pod in [
+            evicted(terminated(137, Some("Error"), None)),
+            evicted(terminated(143, Some("Error"), None)),
+            evicted(terminated(EXIT_KILLED, None, Some(""))),
+        ] {
+            let condition = terminal_condition(&failed_job(), Some(&pod), None).unwrap();
+            assert_eq!(condition.reason, NOTEBOOK_DISRUPTED);
+            assert_eq!(
+                condition.message,
+                "Evicted: The node was low on resource: memory."
+            );
+        }
+        let pod = disruption_target(terminated(137, None, None));
+        let condition = terminal_condition(&failed_job(), Some(&pod), None).unwrap();
+        assert_eq!(condition.reason, NOTEBOOK_DISRUPTED);
+        assert!(
+            condition.message.starts_with("PreemptionByScheduler: "),
+            "{}",
+            condition.message
+        );
+        // Unless the runtime says the container ran out of memory first.
+        let pod = evicted(terminated(137, Some("OOMKilled"), None));
+        let condition = terminal_condition(&failed_job(), Some(&pod), None).unwrap();
+        assert_eq!(condition.reason, NOTEBOOK_OOM_KILLED);
+        // Or kubimo_exec.py gave its verdict before.
+        let pod = disruption_target(terminated(1, None, Some("nb.py: cell 'x' raised")));
+        let condition = terminal_condition(&failed_job(), Some(&pod), None).unwrap();
+        assert_eq!(condition.reason, NOTEBOOK_ERROR);
+    }
+
+    #[test]
+    fn a_lost_container_is_a_disruption() {
+        let pod = terminated(
+            137,
+            Some("ContainerStatusUnknown"),
+            Some("The container could not be located when the pod was terminated"),
+        );
+        let condition = terminal_condition(&failed_job(), Some(&pod), None).unwrap();
+        assert_eq!(condition.reason, NOTEBOOK_DISRUPTED);
+        assert_eq!(
+            condition.message,
+            "ContainerStatusUnknown: The container could not be located when the pod was terminated"
+        );
+    }
+
+    /// SIGKILLed without the runtime's OOMKilled, and without a word from
+    /// kubimo_exec.py (which always has one for its own EXIT_KILLED): killed
+    /// from outside, by a drain's grace running out, say.
+    #[test]
+    fn a_silent_kill_is_a_disruption_not_out_of_memory() {
+        for exit_code in [EXIT_KILLED, 143] {
+            let pod = terminated(exit_code, Some("Error"), None);
+            let condition = terminal_condition(&failed_job(), Some(&pod), None).unwrap();
+            assert_eq!(condition.reason, NOTEBOOK_DISRUPTED, "{exit_code}");
+            assert!(
+                condition.message.contains(&exit_code.to_string()),
+                "{}",
+                condition.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_module_s_transient_failure_is_its_own_reason() {
+        let pod = terminated(EXIT_TRANSIENT, Some("Error"), Some("platform unreachable"));
+        let condition = terminal_condition(&failed_job(), Some(&pod), None).unwrap();
+        assert_eq!(condition.reason, NOTEBOOK_TRANSIENT_ERROR);
+        assert_eq!(condition.message, "platform unreachable");
+    }
+
+    #[test]
+    fn a_container_the_runtime_could_not_start_never_started() {
+        let pod = terminated(
+            128,
+            Some("StartError"),
+            Some("failed to create task: mount"),
+        );
+        let condition = terminal_condition(&failed_job(), Some(&pod), None).unwrap();
+        assert_eq!(condition.reason, NOTEBOOK_NOT_STARTED);
+        assert!(condition.message.ends_with("failed to create task: mount"));
     }
 
     #[test]
@@ -588,9 +881,57 @@ mod tests {
         assert_eq!(condition.reason, NOTEBOOK_CONTAINER_CONFIG_ERROR);
         assert_eq!(condition.message, "secret \"verifier\" not found");
 
-        // Starting up is not being stuck.
+        // A container that does not start, its slot not mounting, say.
         let pod = waiting("ContainerCreating", None);
-        assert!(stuck_condition(&pod, at(86400), None).is_none());
+        assert!(stuck_condition(&pod, at(NOT_STARTED_GRACE_SECS - 1), None).is_none());
+        let condition = stuck_condition(&pod, at(NOT_STARTED_GRACE_SECS), None).unwrap();
+        assert_eq!(condition.reason, NOTEBOOK_NOT_STARTED);
+        assert!(
+            condition.message.contains("ContainerCreating"),
+            "{}",
+            condition.message
+        );
+
+        // A pod no node takes.
+        let mut unscheduled = waiting("Pending", None);
+        let status = unscheduled.status.as_mut().unwrap();
+        status.phase = Some("Pending".to_string());
+        status.container_statuses = None;
+        status.conditions = Some(vec![PodCondition {
+            type_: "PodScheduled".to_string(),
+            status: "False".to_string(),
+            reason: Some("Unschedulable".to_string()),
+            message: Some("0/3 nodes are available: 3 Insufficient memory.".to_string()),
+            ..Default::default()
+        }]);
+        assert!(stuck_condition(&unscheduled, at(NOT_STARTED_GRACE_SECS - 1), None).is_none());
+        let condition = stuck_condition(&unscheduled, at(NOT_STARTED_GRACE_SECS), None).unwrap();
+        assert_eq!(condition.reason, NOTEBOOK_NOT_STARTED);
+        assert_eq!(
+            condition.message,
+            "the pod was not scheduled: 0/3 nodes are available: 3 Insufficient memory."
+        );
+    }
+
+    /// A pod slow to start, then running, is not stuck however long it took;
+    /// nor is one on its way out, which the Job replaces or reports.
+    #[test]
+    fn a_pod_that_started_or_is_going_is_not_stuck() {
+        let created = time().0;
+        let late = Timestamp::from_second(created.as_second() + 86400).unwrap();
+        let running = pod(ContainerState {
+            running: Some(ContainerStateRunning::default()),
+            ..Default::default()
+        });
+        assert!(stuck_condition(&running, late, None).is_none());
+        let finished = terminated(1, None, Some("x"));
+        assert!(stuck_condition(&finished, late, None).is_none());
+        let mut failed = waiting("ContainerCreating", None);
+        failed.status.as_mut().unwrap().phase = Some("Failed".to_string());
+        assert!(stuck_condition(&failed, late, None).is_none());
+        let mut deleting = waiting("ContainerCreating", None);
+        deleting.metadata.deletion_timestamp = Some(time());
+        assert!(stuck_condition(&deleting, late, None).is_none());
     }
 
     #[test]

@@ -631,9 +631,8 @@ pub struct NotebookJobStatus {
     /// [`crate::conditions::NOTEBOOK_SUCCEEDED`] or
     /// [`crate::conditions::NOTEBOOK_FAILED`], which is terminal. A Failed
     /// condition's reason says why (the `NOTEBOOK_*` reasons in
-    /// [`crate::conditions`], or Kubernetes' own, such as `Evicted`), and its
-    /// message is the run's own summary: the cell and the exception that
-    /// stopped it.
+    /// [`crate::conditions`], or Kubernetes' own), and its message is the
+    /// run's own summary: the cell and the exception that stopped it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conditions: Option<Vec<Condition>>,
     /// The Job running the notebook, `<name>-notebook`, once created. Its pod
@@ -660,9 +659,14 @@ pub struct NotebookJobStatus {
 /// read-only, so a run never changes the workspace or its archive; the
 /// notebook writes scratch files under `/tmp`. Its slot's caches stay
 /// writable, so environments it syncs warm the next run on the node.
-/// `spec.timeoutSecs` bounds the run from the Job's start, environment sync
-/// included, and also how long the NotebookJob waits for its Workspace to
-/// become Ready before failing.
+/// `spec.timeoutSecs` bounds the whole run, from the NotebookJob's creation
+/// (or `spec.startAfter`): the wait for its Workspace to become Ready, then
+/// the Job, which gets what that wait left (at least a minute).
+///
+/// A pod Kubernetes takes away (evicted, preempted, its node drained or
+/// lost: a `DisruptionTarget` pod condition) is replaced by a new pod, which
+/// runs the notebook again from the start, without counting against
+/// `spec.backoffLimit`.
 ///
 /// To run a notebook as it was published, pinned and with nothing written
 /// back, point it at a throwaway Workspace restored from that version's
@@ -710,7 +714,11 @@ pub struct NotebookJobSpec {
     /// the workspace root, with the notebook's absolute path as its one
     /// argument. Its exit is the run's verdict, as a notebook's is; a
     /// `SystemExit` with a string (`sys.exit("why")`) fails the run with that
-    /// string as its message. Absent, the notebook itself runs as a script.
+    /// string as its message. Exiting with 75 (`EX_TEMPFAIL`) fails it with
+    /// reason `TransientError` instead, for a failure a new run may not
+    /// meet, with the message the module wrote to the file
+    /// `$KUBIMO_SUMMARY_FILE` names. Absent, the notebook itself runs as a
+    /// script.
     /// A dotted module name (CEL enforced).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 256))]
@@ -727,10 +735,15 @@ pub struct NotebookJobSpec {
     pub env: Option<Vec<EnvVar>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env_from: Option<Vec<EnvFromSource>>,
-    /// Seconds the run may take, from the Job's start: scheduling, mounting
-    /// the workspace and syncing the notebook's environment included. Absent
-    /// means [`NotebookJobSpec::DEFAULT_TIMEOUT_SECS`]. Running out fails the
-    /// NotebookJob with reason `DeadlineExceeded`.
+    /// Seconds the run may take, from the NotebookJob's creation (or
+    /// `startAfter`): waiting for the Workspace to be Ready, scheduling,
+    /// mounting the workspace and syncing the notebook's environment
+    /// included. The Job's deadline is what the Workspace wait left of it,
+    /// never less than a minute. Absent means
+    /// [`NotebookJobSpec::DEFAULT_TIMEOUT_SECS`]. Running out fails the
+    /// NotebookJob with reason `WorkspaceNotReady` while waiting for the
+    /// Workspace, `NotStarted` if its container never started, else
+    /// `DeadlineExceeded`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 86400))]
     pub timeout_secs: Option<i64>,

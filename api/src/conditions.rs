@@ -69,10 +69,39 @@ pub const NOTEBOOK_NOT_FOUND: &str = "NotebookNotFound";
 /// from its PEP 723 header, so none of it ran. The message is the backend's.
 pub const NOTEBOOK_ENVIRONMENT_FAILED: &str = "EnvironmentFailed";
 /// [`NOTEBOOK_FAILED`] reason: the run was killed for exceeding its memory
-/// limit.
+/// limit: the container's runtime says so (its terminated reason is
+/// `OOMKilled`), or `kubimo_exec.py` saw the notebook's process SIGKILLed
+/// while it lived on (only the OOM killer does that) and said so in its
+/// termination message. A container SIGKILLed whole, with no such word, is
+/// [`NOTEBOOK_DISRUPTED`] instead. Deterministic enough not to retry as is.
 pub const NOTEBOOK_OOM_KILLED: &str = "OOMKilled";
-/// [`NOTEBOOK_FAILED`] reason: the run took longer than `spec.timeoutSecs`.
-/// Kubernetes' own Job reason.
+/// [`NOTEBOOK_FAILED`] reason: the run's pod was taken away from under it, by
+/// nothing the notebook did: evicted (node pressure, the Eviction API, a node
+/// drain), preempted, deleted with its node or by a node shutdown (a pod
+/// condition `DisruptionTarget`, a pod reason such as `Evicted`), its
+/// container lost (`ContainerStatusUnknown`), or its container killed by a
+/// signal from outside without a word from `kubimo_exec.py`. Worth a new run.
+/// The Job ignores a failure its pod marks `DisruptionTarget` and starts a new
+/// pod (within `timeoutSecs`), so this reason mostly comes from disruptions
+/// Kubernetes does not mark. The message is Kubernetes', when it has one.
+pub const NOTEBOOK_DISRUPTED: &str = "Disrupted";
+/// [`NOTEBOOK_FAILED`] reason: the run's container never started: its pod
+/// could not be scheduled, its volumes not mounted (the workspace's slot not
+/// restored, say), or its container not created, for ten minutes (or until
+/// its deadline). Usually the cluster's trouble, not
+/// the notebook's: worth a new run. The message is the pod's or kubelet's
+/// latest word on it.
+pub const NOTEBOOK_NOT_STARTED: &str = "NotStarted";
+/// [`NOTEBOOK_FAILED`] reason: with `spec.module`, the module exited with
+/// status 75 (`EX_TEMPFAIL`), reporting a failure that a new run may not
+/// meet (a service it needs was unreachable, say). The message is the one the
+/// module wrote to the file `$KUBIMO_SUMMARY_FILE` names. Only a module can
+/// claim it; a notebook's exit 75 is a [`NOTEBOOK_ERROR`].
+pub const NOTEBOOK_TRANSIENT_ERROR: &str = "TransientError";
+/// [`NOTEBOOK_FAILED`] reason: the run took longer than `spec.timeoutSecs`
+/// (less the time it waited for its Workspace) once its container started;
+/// one that never started is [`NOTEBOOK_NOT_STARTED`]. Kubernetes' own Job
+/// reason.
 pub const NOTEBOOK_DEADLINE_EXCEEDED: &str = "DeadlineExceeded";
 /// [`NOTEBOOK_FAILED`] reason: the run's image could not be pulled, for five
 /// minutes or until its deadline. The message is kubelet's.
@@ -81,8 +110,8 @@ pub const NOTEBOOK_IMAGE_PULL_FAILED: &str = "ImagePullFailure";
 /// for a minute, most often because a Secret or ConfigMap named by
 /// `spec.env`/`spec.envFrom` does not exist. The message is kubelet's.
 pub const NOTEBOOK_CONTAINER_CONFIG_ERROR: &str = "ContainerConfigError";
-/// [`NOTEBOOK_FAILED`] reason: every attempt failed and none said why (a pod
-/// deleted with its node, say). Kubernetes' own Job reason.
+/// [`NOTEBOOK_FAILED`] reason: every attempt failed and none said why (its
+/// pod is gone). Kubernetes' own Job reason.
 pub const NOTEBOOK_BACKOFF_LIMIT_EXCEEDED: &str = "BackoffLimitExceeded";
 /// [`NOTEBOOK_FAILED`] reason: `spec.workspace` names a Workspace that still
 /// did not exist a minute after the NotebookJob was created.

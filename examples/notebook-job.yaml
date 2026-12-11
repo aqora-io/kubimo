@@ -14,7 +14,8 @@
 #   kubectl get notebookjob/run-readme   # Status: Succeeded or Failed, and the Reason
 #
 # A Failed condition's reason says why (NotebookError, NotebookNotFound,
-# EnvironmentFailed, OOMKilled, DeadlineExceeded, ImagePullFailure, ...) and
+# EnvironmentFailed, OOMKilled, DeadlineExceeded, ImagePullFailure, NotStarted,
+# Disrupted, TransientError, ...) and
 # its message is the run's own summary: the cell, the exception and the line
 # that raised it. The full traceback is in the pod's log
 # (`kubectl logs job/run-readme-notebook`).
@@ -57,7 +58,8 @@ spec:
   cpu:
     min: "250m"
     max: "2"
-  # The run's deadline, environment sync included (default 3600).
+  # The run's deadline from the NotebookJob's creation, the wait for the
+  # Workspace and the environment sync included (default 3600).
   timeoutSecs: 900
   # Retries in a new pod (default 0).
   backoffLimit: 0

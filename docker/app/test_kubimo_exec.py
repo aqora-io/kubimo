@@ -157,7 +157,9 @@ def test_mo_stop_is_not_a_failure(tmp_path):
     assert result.returncode == kubimo_exec.EXIT_OK, result.stderr
 
 
-@pytest.mark.parametrize("code, ok", [(0, True), (None, True), (3, False), ("no", False)])
+@pytest.mark.parametrize(
+    "code, ok", [(0, True), (None, True), (3, False), (75, False), ("no", False)]
+)
 def test_sys_exit_ends_the_run_with_its_code(tmp_path, code, ok):
     exits = notebook(f"def _():\n    import sys\n    sys.exit({code!r})\n    return")
     root = _workspace(tmp_path, {"nb.py": exits})
@@ -165,7 +167,8 @@ def test_sys_exit_ends_the_run_with_its_code(tmp_path, code, ok):
     if ok:
         assert result.returncode == kubimo_exec.EXIT_OK, result.stderr
     else:
-        # Never the code itself: 3 would read as NotebookNotFound.
+        # Never the code itself: 3 would read as NotebookNotFound, 75 as
+        # TransientError, which only a module may claim.
         assert result.returncode == kubimo_exec.EXIT_NOTEBOOK_ERROR
         assert message == f"nb.py: exited with {code!r}"
 
@@ -246,6 +249,20 @@ if mode == "reject":
     sys.exit("nb.py: rejected, for a reason of the driver's own")
 if mode == "raise":
     raise ValueError("driver broke")
+if mode == "transient":
+    import os
+    Path(os.environ["KUBIMO_SUMMARY_FILE"]).write_text("platform unreachable, try again")
+    sys.exit(75)
+if mode == "transient-silent":
+    sys.exit(75)
+if mode == "transient-hard":
+    import os
+    Path(os.environ["KUBIMO_SUMMARY_FILE"]).write_text("gone")
+    os._exit(75)
+if mode == "leak":
+    import os
+    print("hidden answer 42", file=sys.stderr, flush=True)
+    os._exit(5)
 """
 
 
@@ -255,6 +272,15 @@ if mode == "raise":
         ("ok", kubimo_exec.EXIT_OK, None),
         ("reject", kubimo_exec.EXIT_NOTEBOOK_ERROR, "nb.py: rejected, for a reason of the driver's own"),
         ("raise", kubimo_exec.EXIT_NOTEBOOK_ERROR, "nb.py: driver raised ValueError: driver broke"),
+        ("transient", kubimo_exec.EXIT_TRANSIENT, "platform unreachable, try again"),
+        ("transient-hard", kubimo_exec.EXIT_TRANSIENT, "gone"),
+        (
+            "transient-silent",
+            kubimo_exec.EXIT_TRANSIENT,
+            "nb.py: driver reported a transient failure",
+        ),
+        # A module's stderr is in the log, never in the summary.
+        ("leak", kubimo_exec.EXIT_NOTEBOOK_ERROR, "nb.py: exited with code 5"),
     ],
 )
 def test_a_module_runs_on_the_notebook_in_its_place(tmp_path, mode, code, expected):
@@ -263,6 +289,40 @@ def test_a_module_runs_on_the_notebook_in_its_place(tmp_path, mode, code, expect
     result, message = _run(root, "nb.py", tmp_path, module="driver")
     assert result.returncode == code, (result.stderr, message)
     assert message == expected
+
+
+def test_a_notebook_cannot_claim_a_transient_failure(tmp_path):
+    dies = notebook("def _():\n    import os\n    os._exit(75)\n    return")
+    root = _workspace(tmp_path, {"nb.py": dies})
+    result, message = _run(root, "nb.py", tmp_path)
+    assert result.returncode == kubimo_exec.EXIT_NOTEBOOK_ERROR
+    assert message.startswith("nb.py: exited with code 75")
+
+
+def test_stderr_is_forwarded_as_it_comes_without_waiting_for_a_newline():
+    import io
+    import threading
+
+    read, write = os.pipe()
+    stream = os.fdopen(read, "rb")
+    sink = io.BytesIO()
+    tail = kubimo_exec._Tail(limit=16)
+    forwarder = threading.Thread(target=kubimo_exec._forward, args=(stream, sink, tail))
+    forwarder.start()
+    os.write(write, b"progress 10%\r")
+    for _ in range(100):
+        if sink.getvalue():
+            break
+        threading.Event().wait(0.05)
+    # Forwarded while the writer is still going, with no newline in sight.
+    assert sink.getvalue() == b"progress 10%\r"
+    os.write(write, b"x" * 100000 + b"\rdone\n")
+    os.close(write)
+    forwarder.join(timeout=5)
+    assert len(sink.getvalue()) == len(b"progress 10%\r") + 100000 + len(b"\rdone\n")
+    # The tail is bounded in bytes, whatever the lines.
+    assert len(tail.data) == 16
+    assert tail.text().endswith("done")
 
 
 def test_a_missing_module_fails_the_run(tmp_path):

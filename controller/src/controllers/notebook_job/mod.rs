@@ -27,6 +27,11 @@ use apply_job::{AppliedJob, NOTEBOOK_JOB_LABEL};
 /// turn up: one applied alongside it can land a moment later.
 const WORKSPACE_GRACE_SECS: i64 = 60;
 
+/// The least a run's Job is given to finish in, however long it waited for
+/// its Workspace (or `timeoutSecs` itself, if shorter): a Workspace Ready a
+/// moment before the budget runs out still gets a real try.
+const MIN_RUN_SECS: i64 = 60;
+
 /// How often to look again at a Workspace that is missing or not Ready.
 const WORKSPACE_RETRY: Duration = Duration::from_secs(5);
 
@@ -80,6 +85,17 @@ fn wait_started_at(notebook_job: &NotebookJob) -> Option<DateTime<Utc>> {
         (Some(created), Some(start_after)) => Some(created.max(start_after)),
         (created, start_after) => created.or(start_after),
     }
+}
+
+/// The Job's `activeDeadlineSeconds`: what is left of `timeoutSecs` once the
+/// NotebookJob has waited for its Workspace, so the whole run stays within
+/// it; never less than [`MIN_RUN_SECS`] (or `timeoutSecs`, if shorter).
+fn job_deadline_secs(notebook_job: &NotebookJob, now: DateTime<Utc>) -> i64 {
+    let timeout = notebook_job.spec.timeout_secs();
+    let waited = seconds_since(wait_started_at(notebook_job), now)
+        .unwrap_or(0)
+        .max(0);
+    (timeout - waited).max(MIN_RUN_SECS.min(timeout))
 }
 
 impl NotebookJobReconciler {
@@ -142,7 +158,11 @@ impl NotebookJobReconciler {
             return Ok(Action::requeue(WORKSPACE_RETRY));
         }
 
-        let job = match self.apply_job(ctx, notebook_job, &workspace).await? {
+        let deadline_secs = job_deadline_secs(notebook_job, now);
+        let job = match self
+            .apply_job(ctx, notebook_job, &workspace, deadline_secs)
+            .await?
+        {
             AppliedJob::Job(job) => job,
             AppliedJob::Deleted => {
                 let condition = apply_status::failed(
@@ -233,5 +253,27 @@ mod tests {
             seconds_since(Some("2026-09-24T12:00:00Z".parse().unwrap()), now),
             Some(60)
         );
+    }
+    #[test]
+    fn the_job_gets_what_the_workspace_wait_left_of_the_timeout() {
+        let at = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        let mut nj = notebook_job(None);
+        nj.spec.timeout_secs = Some(600);
+        // Ready at once: the whole timeout.
+        assert_eq!(job_deadline_secs(&nj, at("2026-09-24T12:00:00Z")), 600);
+        // Ready after four minutes: what is left.
+        assert_eq!(job_deadline_secs(&nj, at("2026-09-24T12:04:00Z")), 360);
+        // Ready at the last moment: still a minute.
+        assert_eq!(
+            job_deadline_secs(&nj, at("2026-09-24T12:09:50Z")),
+            MIN_RUN_SECS
+        );
+        // A timeout shorter than the floor is the floor.
+        nj.spec.timeout_secs = Some(30);
+        assert_eq!(job_deadline_secs(&nj, at("2026-09-24T12:00:29Z")), 30);
+        // Held back by startAfter: the wait counts from then.
+        let mut held = notebook_job(Some("2026-09-24T13:00:00Z"));
+        held.spec.timeout_secs = Some(600);
+        assert_eq!(job_deadline_secs(&held, at("2026-09-24T13:01:00Z")), 540);
     }
 }
