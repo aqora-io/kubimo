@@ -426,6 +426,17 @@ pub(super) fn job_status(
     .or_previous(notebook_job)
 }
 
+/// The status to record before a stuck run's Job is deleted, if its name is
+/// not recorded yet: without it, a run whose failure then went unwritten
+/// would find no Job and no record of one, and create it again.
+fn job_name_first(notebook_job: &NotebookJob, job: &Job) -> Option<NotebookJobStatus> {
+    let recorded = notebook_job
+        .status
+        .as_ref()
+        .is_some_and(|status| status.job_name.is_some());
+    (!recorded).then(|| job_status(notebook_job, job, None))
+}
+
 trait OrPrevious {
     fn or_previous(self, notebook_job: &NotebookJob) -> Self;
 }
@@ -469,10 +480,16 @@ impl NotebookJobReconciler {
             stuck = condition.is_some();
         }
         let status = job_status(notebook_job, job, condition);
-        if notebook_job.status.as_ref() != Some(&status) {
-            self.patch_status(ctx, notebook_job, status).await?;
-        }
         if stuck && let Some(name) = job.metadata.name.as_deref() {
+            // The Job goes before the run is reported Failed: a Failed run
+            // is final (the next reconcile stops at it), so a Job left behind
+            // by a failed delete would run the notebook once a pod came up,
+            // after its failure was reported. Its name is recorded first, so
+            // that a failed status write is then `JobDeleted`, never a second
+            // Job.
+            if let Some(recorded) = job_name_first(notebook_job, job) {
+                self.patch_status(ctx, notebook_job, recorded).await?;
+            }
             let namespace = notebook_job.require_namespace()?;
             // Background: the default for a Job orphans its pods.
             match ctx
@@ -485,6 +502,9 @@ impl NotebookJobReconciler {
                 Err(kubimo::kube::Error::Api(status)) if status.code == 404 => {}
                 Err(err) => return Err(err.into()),
             }
+        }
+        if notebook_job.status.as_ref() != Some(&status) {
+            self.patch_status(ctx, notebook_job, status).await?;
         }
         Ok(())
     }
@@ -955,6 +975,19 @@ mod tests {
             status.completion_time,
             Some("2026-09-24T12:00:00Z".parse().unwrap())
         );
+    }
+
+    /// A stuck run's Job is deleted before its failure is written; its name
+    /// is on record before either, so the run is never created again.
+    #[test]
+    fn a_stuck_runs_job_name_is_recorded_before_its_job_is_deleted() {
+        let mut notebook_job = NotebookJob::new("nj", Default::default());
+        let running = job(&[]);
+        let status = job_name_first(&notebook_job, &running).unwrap();
+        assert_eq!(status.job_name.as_deref(), Some("nj-notebook"));
+        assert_eq!(status.conditions, None);
+        notebook_job.status = Some(status);
+        assert!(job_name_first(&notebook_job, &running).is_none());
     }
 
     #[test]

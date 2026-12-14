@@ -56,11 +56,16 @@ pub(super) fn job_name(name: &str) -> String {
 }
 
 /// What became of a run's Job.
+#[derive(Debug)]
 pub(super) enum AppliedJob {
     Job(Box<Job>),
     /// The Job was created once and is gone: never re-created, since the
     /// notebook may already have had effects.
     Deleted,
+    /// A Job of this name is on its way out (deleting, or left by an earlier
+    /// NotebookJob of the same name for the garbage collector): look again
+    /// once it is gone.
+    Stale,
     /// It cannot run, ever: the NotebookJob fails with this reason and message.
     Refused {
         reason: &'static str,
@@ -68,9 +73,60 @@ pub(super) enum AppliedJob {
     },
 }
 
+/// What the Job found under the run's name, if any, says of the run; `None`
+/// while it is still to be created.
+pub(super) fn existing_job(notebook_job: &NotebookJob, job: Option<Job>) -> Option<AppliedJob> {
+    let uid = notebook_job.metadata.uid.as_deref();
+    let Some(job) = job else {
+        // Recorded once the Job was created: it ran, at least in part.
+        let created = notebook_job
+            .status
+            .as_ref()
+            .and_then(|status| status.job_name.as_ref())
+            .is_some();
+        return created.then_some(AppliedJob::Deleted);
+    };
+    let controller = job
+        .metadata
+        .owner_references
+        .iter()
+        .flatten()
+        .find(|oref| oref.controller == Some(true));
+    if controller.is_some_and(|oref| Some(oref.uid.as_str()) == uid) {
+        return Some(AppliedJob::Job(Box::new(job)));
+    }
+    // A NotebookJob deleted and created again under its name: its old Job
+    // awaits the garbage collector, and is no foreign Job.
+    let previous = controller.is_some_and(|oref| {
+        oref.kind == NotebookJob::kind(&())
+            && oref.api_version == NotebookJob::api_version(&())
+            && Some(oref.name.as_str()) == notebook_job.metadata.name.as_deref()
+    });
+    if job.metadata.deletion_timestamp.is_some() || previous {
+        return Some(AppliedJob::Stale);
+    }
+    let name = job.metadata.name.unwrap_or_default();
+    Some(AppliedJob::Refused {
+        reason: NOTEBOOK_JOB_REJECTED,
+        message: format!("Job {name} already exists and is not this NotebookJob's"),
+    })
+}
+
 impl NotebookJobReconciler {
+    /// The run's Job as it stands, once created (see [`existing_job`]).
+    pub(super) async fn get_job(
+        &self,
+        ctx: &Context,
+        notebook_job: &NotebookJob,
+    ) -> Result<Option<AppliedJob>, kubimo::Error> {
+        let namespace = notebook_job.require_namespace()?;
+        let name = job_name(notebook_job.name()?);
+        let job = ctx.api_namespaced::<Job>(namespace).get_opt(&name).await?;
+        Ok(existing_job(notebook_job, job))
+    }
+
     /// Create the Job once; it is never updated or re-created.
-    pub(super) async fn apply_job(
+    pub(super) async fn create_job(
         &self,
         ctx: &Context,
         notebook_job: &NotebookJob,
@@ -78,32 +134,8 @@ impl NotebookJobReconciler {
         deadline_secs: i64,
     ) -> Result<AppliedJob, kubimo::Error> {
         let namespace = notebook_job.require_namespace()?;
-        let name = job_name(notebook_job.name()?);
-        let jobs = ctx.api_namespaced::<Job>(namespace);
-        if let Some(job) = jobs.get_opt(&name).await? {
-            let owned = job.metadata.owner_references.iter().flatten().any(|oref| {
-                oref.controller == Some(true)
-                    && Some(&oref.uid) == notebook_job.metadata.uid.as_ref()
-            });
-            if !owned {
-                return Ok(AppliedJob::Refused {
-                    reason: NOTEBOOK_JOB_REJECTED,
-                    message: format!("Job {name} already exists and is not this NotebookJob's"),
-                });
-            }
-            return Ok(AppliedJob::Job(Box::new(job)));
-        }
-        // Recorded once the Job was created: it ran, at least in part.
-        let created = notebook_job
-            .status
-            .as_ref()
-            .and_then(|status| status.job_name.as_ref())
-            .is_some();
-        if created {
-            return Ok(AppliedJob::Deleted);
-        }
-
-        match jobs
+        match ctx
+            .api_namespaced::<Job>(namespace)
             .patch(&build_job(
                 &ctx.config,
                 notebook_job,
@@ -620,6 +652,94 @@ mod tests {
         assert_eq!(conditions[0].status.as_deref(), Some("True"));
         // A pod failure policy needs it.
         assert_eq!(pod_spec(&job).restart_policy.as_deref(), Some("Never"));
+    }
+
+    fn found(owner: Option<(&str, &str, &str)>, deleting: bool) -> Option<Job> {
+        let mut job = build(spec());
+        job.metadata.owner_references = owner.map(|(kind, name, uid)| {
+            vec![
+                kubimo::k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference {
+                    api_version: NotebookJob::api_version(&()).into_owned(),
+                    kind: kind.to_string(),
+                    name: name.to_string(),
+                    uid: uid.to_string(),
+                    controller: Some(true),
+                    ..Default::default()
+                },
+            ]
+        });
+        if deleting {
+            job.metadata.deletion_timestamp = Some(
+                kubimo::k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                    "2026-09-24T12:00:00Z".parse().unwrap(),
+                ),
+            );
+        }
+        Some(job)
+    }
+
+    /// Found under the run's name, or recorded as created: the run is past
+    /// creating its Job, and the Workspace no longer gates it.
+    #[test]
+    fn a_job_once_created_is_found_or_reported_deleted() {
+        let mut nj = notebook_job(spec());
+        assert!(existing_job(&nj, None).is_none());
+        assert!(matches!(
+            existing_job(&nj, found(Some(("NotebookJob", "bmonj-x", "uid-1")), false)),
+            Some(AppliedJob::Job(_))
+        ));
+        // Ours, even while it goes.
+        assert!(matches!(
+            existing_job(&nj, found(Some(("NotebookJob", "bmonj-x", "uid-1")), true)),
+            Some(AppliedJob::Job(_))
+        ));
+        nj.status = Some(kubimo::NotebookJobStatus {
+            job_name: Some("bmonj-x-notebook".to_string()),
+            ..Default::default()
+        });
+        assert!(matches!(existing_job(&nj, None), Some(AppliedJob::Deleted)));
+    }
+
+    /// A NotebookJob deleted and created again under its name finds the old
+    /// one's Job awaiting the garbage collector: it waits for it to go.
+    #[test]
+    fn a_previous_notebook_jobs_job_is_waited_out() {
+        let nj = notebook_job(spec());
+        for (owner, deleting) in [
+            (Some(("NotebookJob", "bmonj-x", "uid-0")), false),
+            (Some(("NotebookJob", "bmonj-x", "uid-0")), true),
+            (Some(("CacheJob", "bmonj-x", "uid-0")), true),
+            (None, true),
+        ] {
+            assert!(
+                matches!(
+                    existing_job(&nj, found(owner, deleting)),
+                    Some(AppliedJob::Stale)
+                ),
+                "{owner:?} {deleting}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_foreign_job_is_refused() {
+        let nj = notebook_job(spec());
+        for owner in [
+            None,
+            Some(("CacheJob", "bmonj-x", "uid-0")),
+            Some(("NotebookJob", "other", "uid-0")),
+        ] {
+            assert!(
+                matches!(
+                    existing_job(&nj, found(owner, false)),
+                    Some(AppliedJob::Refused {
+                        reason: NOTEBOOK_JOB_REJECTED,
+                        ..
+                    })
+                ),
+                "{owner:?}"
+            );
+        }
     }
 
     /// The exit statuses here are kubimo_exec.py's own: read them from the

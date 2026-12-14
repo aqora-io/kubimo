@@ -259,6 +259,12 @@ if mode == "transient-hard":
     import os
     Path(os.environ["KUBIMO_SUMMARY_FILE"]).write_text("gone")
     os._exit(75)
+if mode == "exit-with-summary":
+    import os
+    Path(os.environ["KUBIMO_SUMMARY_FILE"]).write_text("3 of 5 checks failed")
+    sys.exit(3)
+if mode == "exit-silent":
+    sys.exit(3)
 if mode == "leak":
     import os
     print("hidden answer 42", file=sys.stderr, flush=True)
@@ -279,6 +285,9 @@ if mode == "leak":
             kubimo_exec.EXIT_TRANSIENT,
             "nb.py: driver reported a transient failure",
         ),
+        # A bare status keeps the summary the module wrote, if it wrote one.
+        ("exit-with-summary", kubimo_exec.EXIT_NOTEBOOK_ERROR, "3 of 5 checks failed"),
+        ("exit-silent", kubimo_exec.EXIT_NOTEBOOK_ERROR, "nb.py: driver exited with 3"),
         # A module's stderr is in the log, never in the summary.
         ("leak", kubimo_exec.EXIT_NOTEBOOK_ERROR, "nb.py: exited with code 5"),
     ],
@@ -289,6 +298,29 @@ def test_a_module_runs_on_the_notebook_in_its_place(tmp_path, mode, code, expect
     result, message = _run(root, "nb.py", tmp_path, module="driver")
     assert result.returncode == code, (result.stderr, message)
     assert message == expected
+
+
+ODD_DRIVER = """
+import sys
+from pathlib import Path
+
+assert Path(sys.argv[1]).name == "-odd.py", sys.argv
+"""
+
+
+@pytest.mark.parametrize("module", [None, "driver"])
+def test_a_notebook_named_like_an_option_still_runs(tmp_path, module):
+    # Admission allows a path starting with `-`: it is a value all the way down.
+    root = _workspace(tmp_path, {"-odd.py": PASSES, "driver.py": ODD_DRIVER})
+    result, message = _run(root, "-odd.py", tmp_path, module=module)
+    assert result.returncode == kubimo_exec.EXIT_OK, (result.stderr, message)
+
+
+def test_a_notebook_named_like_an_option_still_says_where_it_failed(tmp_path):
+    root = _workspace(tmp_path, {"-odd.py": RAISES})
+    result, message = _run(root, "-odd.py", tmp_path)
+    assert result.returncode == kubimo_exec.EXIT_NOTEBOOK_ERROR, result.stderr
+    assert message.startswith("-odd.py: cell 'check' raised ValueError"), message
 
 
 def test_a_notebook_cannot_claim_a_transient_failure(tmp_path):

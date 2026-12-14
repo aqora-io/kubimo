@@ -35,6 +35,9 @@ const MIN_RUN_SECS: i64 = 60;
 /// How often to look again at a Workspace that is missing or not Ready.
 const WORKSPACE_RETRY: Duration = Duration::from_secs(5);
 
+/// How often to look again at a Job of the run's name on its way out.
+const STALE_JOB_RETRY: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone, Copy)]
 struct NotebookJobReconciler;
 
@@ -104,6 +107,13 @@ impl NotebookJobReconciler {
         ctx: &Context,
         notebook_job: &NotebookJob,
     ) -> Result<Action, kubimo::Error> {
+        // Once the Job exists, the Workspace no longer gates the run: a
+        // Workspace briefly not Ready (or gone) mid-run must neither fail it
+        // nor keep its Job's outcome from the status.
+        if let Some(applied) = self.get_job(ctx, notebook_job).await? {
+            return self.settle_job(ctx, notebook_job, applied).await;
+        }
+
         let namespace = notebook_job.require_namespace()?;
         let generation = notebook_job.metadata.generation;
         let now = Utc::now();
@@ -159,10 +169,21 @@ impl NotebookJobReconciler {
         }
 
         let deadline_secs = job_deadline_secs(notebook_job, now);
-        let job = match self
-            .apply_job(ctx, notebook_job, &workspace, deadline_secs)
-            .await?
-        {
+        let applied = self
+            .create_job(ctx, notebook_job, &workspace, deadline_secs)
+            .await?;
+        self.settle_job(ctx, notebook_job, applied).await
+    }
+
+    /// Report what became of the run's Job.
+    async fn settle_job(
+        &self,
+        ctx: &Context,
+        notebook_job: &NotebookJob,
+        applied: AppliedJob,
+    ) -> Result<Action, kubimo::Error> {
+        let generation = notebook_job.metadata.generation;
+        let job = match applied {
             AppliedJob::Job(job) => job,
             AppliedJob::Deleted => {
                 let condition = apply_status::failed(
@@ -176,6 +197,9 @@ impl NotebookJobReconciler {
                 self.patch_failed(ctx, notebook_job, condition).await?;
                 return Ok(Action::await_change());
             }
+            // Its deletion comes back through `.owns(jobs)` too; the requeue
+            // is in case the watch misses it.
+            AppliedJob::Stale => return Ok(Action::requeue(STALE_JOB_RETRY)),
             AppliedJob::Refused { reason, message } => {
                 let condition = apply_status::failed(reason, message, generation);
                 self.patch_failed(ctx, notebook_job, condition).await?;

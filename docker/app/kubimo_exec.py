@@ -247,19 +247,17 @@ async def run_notebook(
     path = resolve_notebook(root, notebook)
     with tempfile.TemporaryDirectory(prefix="kubimo-exec-") as scratch:
         summary_path = Path(scratch) / "summary"
+        # `--flag=value` throughout, so a notebook named `-odd.py` is still a
+        # value, never an option.
         args = [
             os.path.abspath(__file__),
-            "--one",
-            str(path),
-            "--name",
-            notebook,
-            "--summary",
-            str(summary_path),
-            "--log-level",
-            log_level,
+            f"--one={path}",
+            f"--name={notebook}",
+            f"--summary={summary_path}",
+            f"--log-level={log_level}",
         ]
         if module:
-            args.extend(["--module", module])
+            args.append(f"--module={module}")
         logger.info(f"Syncing the environment of {notebook}")
         plan = await plan_launch(path, args, backend, name=notebook)
         logger.info(f"Running {module} on {notebook}" if module else f"Running {notebook}")
@@ -318,7 +316,8 @@ def run_module(
     """Run `module` as `python -m module <path>` would; its exit status.
 
     It finds the summary file in `$KUBIMO_SUMMARY_FILE`, for a failure it
-    exits with a bare status for (`EXIT_TRANSIENT`)."""
+    exits with a bare status for (`EXIT_TRANSIENT`, or any other integer
+    status, whose summary then stands over a generic one)."""
     import importlib.util
     import runpy
 
@@ -342,12 +341,22 @@ def run_module(
         if isinstance(error.code, str):
             # sys.exit("why"): the module's own verdict, as it put it.
             return fail(error.code)
+        if isinstance(error.code, int) and _has_summary(summary_path):
+            # sys.exit(n) after writing its summary: that summary stands.
+            return EXIT_NOTEBOOK_ERROR
         return fail(f"{name}: {module} exited with {error.code!r}")
     except BaseException as error:  # noqa: BLE001 -- the verdict is ours to give
         traceback.print_exc()
         exception = "".join(traceback.format_exception_only(type(error), error)).strip()
         return fail(f"{name}: {module} raised {exception}")
     return EXIT_OK
+
+
+def _has_summary(path: Path | None) -> bool:
+    try:
+        return path is not None and bool(path.read_text(encoding="utf-8").strip())
+    except OSError:
+        return False
 
 
 def run_one(path: Path, name: str, summary_path: Path | None, module: str | None = None) -> int:
