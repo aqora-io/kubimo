@@ -88,9 +88,10 @@ pub const NOTEBOOK_DISRUPTED: &str = "Disrupted";
 /// [`NOTEBOOK_FAILED`] reason: the run's container never started: its pod
 /// could not be scheduled, its volumes not mounted (the workspace's slot not
 /// restored, say), or its container not created, for ten minutes (or until
-/// its deadline). Usually the cluster's trouble, not
-/// the notebook's: worth a new run. The message is the pod's or kubelet's
-/// latest word on it.
+/// its deadline); or its Job was never created within `spec.timeoutSecs`
+/// though its Workspace was Ready (the controller was down, say). Usually
+/// the cluster's trouble, not the notebook's: worth a new run. The message is
+/// the pod's or kubelet's latest word on it, or the controller's.
 pub const NOTEBOOK_NOT_STARTED: &str = "NotStarted";
 /// [`NOTEBOOK_FAILED`] reason: with `spec.module`, the module exited with
 /// status 75 (`EX_TEMPFAIL`), reporting a failure that a new run may not

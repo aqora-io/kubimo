@@ -8,9 +8,11 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::prelude::*;
 use kubimo::conditions::{
-    NOTEBOOK_JOB_DELETED, NOTEBOOK_WORKSPACE_MISSING, NOTEBOOK_WORKSPACE_NOT_READY,
+    NOTEBOOK_JOB_DELETED, NOTEBOOK_NOT_STARTED, NOTEBOOK_WORKSPACE_MISSING,
+    NOTEBOOK_WORKSPACE_NOT_READY,
 };
 use kubimo::k8s_openapi::api::batch::v1::Job;
+use kubimo::k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kubimo::kube::runtime::{Controller, controller::Action, watcher};
 use kubimo::{NotebookJob, Workspace, prelude::*};
 
@@ -101,6 +103,44 @@ fn job_deadline_secs(notebook_job: &NotebookJob, now: DateTime<Utc>) -> i64 {
     (timeout - waited).max(MIN_RUN_SECS.min(timeout))
 }
 
+/// Whether a run whose Job doesn't exist yet may start now.
+#[derive(Debug)]
+enum StartGate {
+    /// The Workspace is Ready, with time left: create the Job.
+    Start,
+    /// The Workspace is not Ready yet, with time left: look again.
+    Wait,
+    /// `timeoutSecs` ran out before the run could start: fail it with this.
+    Expired(Condition),
+}
+
+/// Whether to start a run whose Job doesn't exist yet: only within
+/// `timeoutSecs` of [`wait_started_at`], even with its Workspace Ready (a
+/// controller down past the deadline must not start the run late).
+fn start_gate(notebook_job: &NotebookJob, workspace_ready: bool, now: DateTime<Utc>) -> StartGate {
+    let timeout = notebook_job.spec.timeout_secs();
+    let expired =
+        seconds_since(wait_started_at(notebook_job), now).is_some_and(|waited| waited >= timeout);
+    let generation = notebook_job.metadata.generation;
+    match (workspace_ready, expired) {
+        (true, false) => StartGate::Start,
+        (false, false) => StartGate::Wait,
+        (false, true) => StartGate::Expired(apply_status::failed(
+            NOTEBOOK_WORKSPACE_NOT_READY,
+            format!(
+                "Workspace {:?} was not Ready within {timeout}s",
+                notebook_job.spec.workspace,
+            ),
+            generation,
+        )),
+        (true, true) => StartGate::Expired(apply_status::failed(
+            NOTEBOOK_NOT_STARTED,
+            format!("The run was not started within {timeout}s"),
+            generation,
+        )),
+    }
+}
+
 impl NotebookJobReconciler {
     async fn apply_job_resources(
         &self,
@@ -149,23 +189,13 @@ impl NotebookJobReconciler {
             return Ok(Action::requeue(remaining));
         }
 
-        if !is_workspace_ready(&workspace) {
-            if seconds_since(wait_started_at(notebook_job), now)
-                .is_some_and(|waited| waited >= notebook_job.spec.timeout_secs())
-            {
-                let condition = apply_status::failed(
-                    NOTEBOOK_WORKSPACE_NOT_READY,
-                    format!(
-                        "Workspace {:?} was not Ready within {}s",
-                        notebook_job.spec.workspace,
-                        notebook_job.spec.timeout_secs()
-                    ),
-                    generation,
-                );
+        match start_gate(notebook_job, is_workspace_ready(&workspace), now) {
+            StartGate::Start => {}
+            StartGate::Wait => return Ok(Action::requeue(WORKSPACE_RETRY)),
+            StartGate::Expired(condition) => {
                 self.patch_failed(ctx, notebook_job, condition).await?;
                 return Ok(Action::await_change());
             }
-            return Ok(Action::requeue(WORKSPACE_RETRY));
         }
 
         let deadline_secs = job_deadline_secs(notebook_job, now);
@@ -299,5 +329,37 @@ mod tests {
         let mut held = notebook_job(Some("2026-09-24T13:00:00Z"));
         held.spec.timeout_secs = Some(600);
         assert_eq!(job_deadline_secs(&held, at("2026-09-24T13:01:00Z")), 540);
+    }
+
+    #[test]
+    fn a_run_starts_only_within_its_timeout_even_with_its_workspace_ready() {
+        let at = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        let mut nj = notebook_job(None);
+        nj.spec.timeout_secs = Some(90);
+        let reason = |gate: StartGate| match gate {
+            StartGate::Expired(condition) => Some(condition.reason),
+            StartGate::Start | StartGate::Wait => None,
+        };
+        // Within the timeout: start when Ready, else wait.
+        let within = at("2026-09-24T12:01:29Z");
+        assert!(matches!(start_gate(&nj, true, within), StartGate::Start));
+        assert!(matches!(start_gate(&nj, false, within), StartGate::Wait));
+        // Past it (a controller down meanwhile): never a Job, Ready or not.
+        let past = at("2026-09-24T12:01:30Z");
+        assert_eq!(
+            reason(start_gate(&nj, true, past)).as_deref(),
+            Some(NOTEBOOK_NOT_STARTED)
+        );
+        assert_eq!(
+            reason(start_gate(&nj, false, past)).as_deref(),
+            Some(NOTEBOOK_WORKSPACE_NOT_READY)
+        );
+        // Held back by startAfter: the timeout counts from then.
+        let mut held = notebook_job(Some("2026-09-24T13:00:00Z"));
+        held.spec.timeout_secs = Some(90);
+        assert!(matches!(
+            start_gate(&held, true, at("2026-09-24T13:01:00Z")),
+            StartGate::Start
+        ));
     }
 }

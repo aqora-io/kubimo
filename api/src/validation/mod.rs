@@ -181,13 +181,24 @@ pub fn notebook_job_name_length() -> Rule {
 /// checks the resolved path again (a symlink may still point out); this keeps
 /// an obviously bad one from ever becoming a Job. Only `.py`: a markdown
 /// notebook's environment is synced through a carrier file written next to
-/// it, and the workspace is mounted read-only.
+/// it, and the workspace is mounted read-only. No `$`: Kubernetes expands
+/// `$(VAR)` in a container's command and env values, which the path is passed
+/// through, so `$(X).py` could run another notebook.
 pub fn notebook_job_notebook_path() -> Rule {
     Rule::new(include_str!("./notebook_job_notebook_path.cel"))
         .message(
-            "notebook job notebook must be a relative path to a .py file without empty, . or .. segments or control characters",
+            "notebook job notebook must be a relative path to a .py file without empty, . or .. segments, $ or control characters",
         )
         .field_path(".spec.notebook")
+}
+
+/// A Workspace name (a DNS-1123 subdomain, as every object name is): one
+/// that can't name a Workspace would fail every reconcile before the missing
+/// Workspace's grace could end it, and the spec is immutable.
+pub fn notebook_job_workspace() -> Rule {
+    Rule::new(include_str!("./notebook_job_workspace.cel"))
+        .message("notebook job workspace must be a valid Workspace name")
+        .field_path(".spec.workspace")
 }
 
 /// A dotted Python module name, as `python -m` takes it: what start.sh and
@@ -263,6 +274,7 @@ mod tests {
         test_compiles(pool_name_is_a_service_name());
         test_compiles(notebook_job_name_length());
         test_compiles(notebook_job_notebook_path());
+        test_compiles(notebook_job_workspace());
         test_compiles(notebook_job_module());
         test_compiles(notebook_job_immutable());
         test_compiles(notebook_job_max_memory_greater_than_min());
@@ -336,10 +348,49 @@ mod tests {
             "nb",
             "a\tb.py",
             "a\u{7f}.py",
+            "$(EXAMPLE).py",
+            "a/$$.py",
+            "$HOME.py",
         ] {
             assert!(
                 !admits_notebook(&rule, serde_json::json!({"notebook": path})),
                 "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn notebook_job_workspaces_are_object_names() {
+        let rule = notebook_job_workspace();
+        let long = "a".repeat(253);
+        for workspace in ["ws", "my-workspace", "a.b-c.d", "0a", long.as_str()] {
+            assert!(
+                admits_notebook(
+                    &rule,
+                    serde_json::json!({"workspace": workspace, "notebook": "nb.py"})
+                ),
+                "{workspace}"
+            );
+        }
+        let too_long = "a".repeat(254);
+        for workspace in [
+            "",
+            "-a",
+            "a-",
+            "A",
+            "a_b",
+            "a..b",
+            ".a",
+            "a/b",
+            "a b",
+            too_long.as_str(),
+        ] {
+            assert!(
+                !admits_notebook(
+                    &rule,
+                    serde_json::json!({"workspace": workspace, "notebook": "nb.py"})
+                ),
+                "{workspace:?}"
             );
         }
     }

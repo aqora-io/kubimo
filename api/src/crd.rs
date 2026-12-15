@@ -19,9 +19,9 @@ use crate::validation::{
     import_job_unique_output_paths, log_level, notebook_job_immutable,
     notebook_job_max_cpu_greater_than_min, notebook_job_max_memory_greater_than_min,
     notebook_job_module, notebook_job_name_length, notebook_job_notebook_path,
-    pool_command_not_render, pool_immutable_fields, pool_max_cpu_greater_than_min,
-    pool_max_memory_greater_than_min, pool_name_is_a_service_name, runner_immutable_fields,
-    runner_max_cpu_greater_than_min, runner_max_memory_greater_than_min,
+    notebook_job_workspace, pool_command_not_render, pool_immutable_fields,
+    pool_max_cpu_greater_than_min, pool_max_memory_greater_than_min, pool_name_is_a_service_name,
+    runner_immutable_fields, runner_max_cpu_greater_than_min, runner_max_memory_greater_than_min,
     workspace_immutable_fields, workspace_restore_from_not_indexer_prefix,
 };
 
@@ -661,7 +661,8 @@ pub struct NotebookJobStatus {
 /// writable, so environments it syncs warm the next run on the node.
 /// `spec.timeoutSecs` bounds the whole run, from the NotebookJob's creation
 /// (or `spec.startAfter`): the wait for its Workspace to become Ready, then
-/// the Job, which gets what that wait left (at least a minute).
+/// the Job, which gets what that wait left (at least a minute). A run not
+/// started by then (the controller down meanwhile, say) never starts.
 ///
 /// A pod Kubernetes takes away (evicted, preempted, its node drained or
 /// lost: a `DisruptionTarget` pod condition) is replaced by a new pod, which
@@ -691,6 +692,7 @@ pub struct NotebookJobStatus {
     printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#,
     validation = notebook_job_name_length(),
     validation = notebook_job_notebook_path(),
+    validation = notebook_job_workspace(),
     validation = notebook_job_module(),
     validation = notebook_job_immutable(),
     validation = notebook_job_max_memory_greater_than_min(),
@@ -700,10 +702,11 @@ pub struct NotebookJobStatus {
 #[serde(rename_all = "camelCase")]
 pub struct NotebookJobSpec {
     /// The Workspace whose notebook runs, from its slot, as its runners see
-    /// it. The NotebookJob becomes its child, and waits for it to be Ready.
+    /// it (a valid object name, CEL enforced). The NotebookJob becomes its
+    /// child, and waits for it to be Ready.
     pub workspace: String,
     /// The notebook, relative to the workspace root: a `.py` marimo notebook,
-    /// with no empty, `.` or `..` segments (CEL enforced). It runs from the
+    /// with no empty, `.` or `..` segments and no `$` (CEL enforced). It runs from the
     /// workspace root, like a runner's kernel, so its relative paths resolve
     /// as they do in the editor.
     #[schemars(length(min = 4, max = 1024))]
@@ -742,8 +745,8 @@ pub struct NotebookJobSpec {
     /// never less than a minute. Absent means
     /// [`NotebookJobSpec::DEFAULT_TIMEOUT_SECS`]. Running out fails the
     /// NotebookJob with reason `WorkspaceNotReady` while waiting for the
-    /// Workspace, `NotStarted` if its container never started, else
-    /// `DeadlineExceeded`.
+    /// Workspace, `NotStarted` if its Job was never created or its
+    /// container never started, else `DeadlineExceeded`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 86400))]
     pub timeout_secs: Option<i64>,
