@@ -102,17 +102,33 @@ fn non_empty(text: Option<&str>) -> Option<&str> {
     text.map(str::trim).filter(|text| !text.is_empty())
 }
 
+/// The containers that can keep the notebook from starting, with the label
+/// their messages get: the notebook's own, then its sidecars (init
+/// containers), which must start before it.
+fn starting_containers(pod: &Pod) -> impl Iterator<Item = (Option<String>, &ContainerStatus)> {
+    let status = pod.status.as_ref();
+    let notebook = notebook_container(pod).map(|container| (None, container));
+    let sidecars = status
+        .and_then(|status| status.init_container_statuses.as_ref())
+        .into_iter()
+        .flatten()
+        .map(|container| (Some(format!("sidecar {}", container.name)), container));
+    notebook.into_iter().chain(sidecars)
+}
+
 /// Why the notebook container cannot start, with the grace it gets: an image
-/// that does not pull, a configuration kubelet refuses, or else anything that
-/// keeps it from ever starting.
+/// that does not pull, a configuration kubelet refuses (its own or a
+/// sidecar's), or else anything that keeps it from ever starting.
 fn waiting_cause(pod: &Pod) -> Option<(&'static str, String, i64)> {
-    let container = notebook_container(pod);
-    let waiting = container
-        .and_then(|container| container.state.as_ref())
-        .and_then(|state| state.waiting.as_ref());
-    if let Some(waiting) = waiting
-        && let Some(reason) = waiting.reason.as_deref()
-    {
+    for (label, container) in starting_containers(pod) {
+        let waiting = container
+            .state
+            .as_ref()
+            .and_then(|state| state.waiting.as_ref());
+        let Some(waiting) = waiting else { continue };
+        let Some(reason) = waiting.reason.as_deref() else {
+            continue;
+        };
         let ours = if IMAGE_PULL_REASONS.contains(&reason) {
             Some((NOTEBOOK_IMAGE_PULL_FAILED, IMAGE_PULL_GRACE_SECS))
         } else if CONFIG_REASONS.contains(&reason) {
@@ -122,7 +138,11 @@ fn waiting_cause(pod: &Pod) -> Option<(&'static str, String, i64)> {
         };
         if let Some((ours, grace)) = ours {
             let message = non_empty(waiting.message.as_deref()).unwrap_or(reason);
-            return Some((ours, message.to_string(), grace));
+            let message = match label {
+                Some(label) => format!("{label}: {message}"),
+                None => message.to_string(),
+            };
+            return Some((ours, message, grace));
         }
     }
     never_started(pod).map(|message| (NOTEBOOK_NOT_STARTED, message, NOT_STARTED_GRACE_SECS))
@@ -891,6 +911,24 @@ mod tests {
         assert_eq!(condition.type_, NOTEBOOK_FAILED);
         assert_eq!(condition.reason, NOTEBOOK_IMAGE_PULL_FAILED);
         assert_eq!(condition.message, "ErrImagePull");
+
+        // A sidecar kubelet can't create keeps the notebook from starting.
+        let mut pod = waiting("PodInitializing", None);
+        pod.status.as_mut().unwrap().init_container_statuses = Some(vec![ContainerStatus {
+            name: "proxy".to_string(),
+            state: Some(ContainerState {
+                waiting: Some(ContainerStateWaiting {
+                    reason: Some("CreateContainerConfigError".to_string()),
+                    message: Some("secret \"key\" not found".to_string()),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]);
+        assert!(stuck_condition(&pod, at(CONFIG_GRACE_SECS - 1), None).is_none());
+        let condition = stuck_condition(&pod, at(CONFIG_GRACE_SECS), None).unwrap();
+        assert_eq!(condition.reason, NOTEBOOK_CONTAINER_CONFIG_ERROR);
+        assert_eq!(condition.message, "sidecar proxy: secret \"key\" not found");
 
         let pod = waiting(
             "CreateContainerConfigError",

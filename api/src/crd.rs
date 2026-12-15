@@ -738,6 +738,16 @@ pub struct NotebookJobSpec {
     pub env: Option<Vec<EnvVar>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env_from: Option<Vec<EnvFromSource>>,
+    /// Containers run beside the notebook, as Kubernetes native sidecars
+    /// (init containers with `restartPolicy: Always`, set by the controller):
+    /// each starts before the notebook (after its `startupProbe` succeeds, if
+    /// it has one), and is stopped once the notebook exits, so the Job still
+    /// completes. Needs Kubernetes 1.29 or later. A sidecar that can't start
+    /// fails the run as it would the notebook's own container
+    /// (`ImagePullFailure`, `ContainerConfigError`, `NotStarted`). Must not be
+    /// named `notebook`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidecars: Option<Vec<Container>>,
     /// Seconds the run may take, from the NotebookJob's creation (or
     /// `startAfter`): waiting for the Workspace to be Ready, scheduling,
     /// mounting the workspace and syncing the notebook's environment

@@ -253,8 +253,21 @@ pub(super) fn build_job(
         )
     };
 
+    // Native sidecars: started before the notebook, stopped after it, so they
+    // never keep the Job from completing.
+    let sidecars = spec.sidecars.as_ref().map(|sidecars| {
+        sidecars
+            .iter()
+            .map(|sidecar| Container {
+                restart_policy: Some("Always".into()),
+                ..sidecar.clone()
+            })
+            .collect::<Vec<_>>()
+    });
+
     // Sandboxed like a runner pod (see `runner_pod`): it runs user notebooks.
     let pod_spec = PodSpec {
+        init_containers: sidecars,
         runtime_class_name: sandbox_runtime_class(),
         automount_service_account_token: Some(false),
         enable_service_links: Some(false),
@@ -400,6 +413,33 @@ mod tests {
             .filter(|var| var.name == name)
             .map(|var| var.value.as_deref())
             .collect()
+    }
+
+    #[test]
+    fn sidecars_run_as_native_sidecars_beside_the_notebook() {
+        let job = build(spec());
+        assert!(pod_spec(&job).init_containers.is_none());
+
+        let proxy = Container {
+            name: "proxy".to_string(),
+            image: Some("nginx".to_string()),
+            ..Default::default()
+        };
+        let job = build(NotebookJobSpec {
+            sidecars: Some(vec![proxy.clone()]),
+            ..spec()
+        });
+        // Still the notebook alone among the containers, so the Job
+        // completes with it.
+        assert_eq!(container(&job).name, NOTEBOOK_CONTAINER);
+        let sidecars = pod_spec(&job).init_containers.as_ref().unwrap();
+        assert_eq!(
+            sidecars,
+            &vec![Container {
+                restart_policy: Some("Always".to_string()),
+                ..proxy
+            }]
+        );
     }
 
     #[test]
