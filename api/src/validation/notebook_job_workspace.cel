@@ -1,0 +1,2 @@
+self.spec.workspace.size() <= 253 &&
+self.spec.workspace.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')

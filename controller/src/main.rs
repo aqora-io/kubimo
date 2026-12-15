@@ -117,6 +117,10 @@ async fn main() -> ExitCode {
                 .await
                 .unwrap()
                 .wait(),
+            controllers::notebook_job::run(ctx.clone(), shutdown_signal("notebook_job"))
+                .await
+                .unwrap()
+                .wait(),
             controllers::budget::run(ctx.clone(), shutdown_signal("budget"))
                 .await
                 .unwrap()
