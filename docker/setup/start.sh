@@ -188,12 +188,23 @@ if [[ "$cmd" == "edit" || "$cmd" == "run" ]]; then
   fi
 fi
 
+# A hosted runner is embedded cross-site, where browsers only keep a
+# partitioned cookie. marimo then refuses cookie-authenticated writes from any
+# page but https://<its own host>, so a runner without an https origin, like
+# local dev over plain HTTP, keeps an ordinary cookie.
+export_session_cookie_flags() {
+  export MARIMO_SERVER_SESSION_COOKIE_SECURE=true
+  if [[ "$origin" == https://* ]]; then
+    export MARIMO_SERVER_SESSION_COOKIE_PARTITIONED=true
+  fi
+}
+
 # --sandbox on a directory runs each notebook's kernel in the environment its
 # PEP 723 header describes, built by $sandbox, with this image's marimo wheel
 # overlaid (MARIMO_RUNTIME_WHEEL); nothing is synced before marimo starts.
 if [[ "$cmd" == "edit" ]]; then
   export MARIMO_IN_SECURE_ENVIRONMENT=true
-  export MARIMO_SESSION_COOKIE_SECURE=true
+  export_session_cookie_flags
   # Otherwise marimo relaunches its server through `uv run` to overlay its
   # editor tools on this interpreter, which already has them. marimo pops the
   # variable, so kernels do not inherit it.
@@ -210,7 +221,7 @@ if [[ "$cmd" == "edit" ]]; then
 
 elif [[ "$cmd" == "run" ]]; then
   export MARIMO_IN_SECURE_ENVIRONMENT=true
-  export MARIMO_SESSION_COOKIE_SECURE=true
+  export_session_cookie_flags
   if [[ "${KUBIMO_ISOLATE_APPS:-}" == "false" ]]; then
     isolate_apps false
   else
