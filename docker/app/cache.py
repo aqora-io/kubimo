@@ -15,7 +15,6 @@ import os
 import random
 from pathlib import Path
 
-from kubimo_walk import find_files
 from marimo._convert import MarimoConvert
 from marimo._environments import backends, process, script_metadata
 from marimo._environments.errors import EnvironmentManagerError
@@ -149,6 +148,10 @@ async def _cache_all_apps(
     timeout: float,
     backend: str,
 ):
+    # Imported only now: marimo launches the --one workers with `python -P`,
+    # which leaves this script's directory, and kubimo_walk, off sys.path.
+    from kubimo_walk import find_files
+
     root = Path(directory).resolve()
     files = find_files(root, include_gitignored=include_gitignored)
     notebooks = []
