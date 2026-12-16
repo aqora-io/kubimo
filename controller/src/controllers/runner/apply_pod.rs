@@ -13,8 +13,8 @@ use super::RunnerReconciler;
 /// What an apply did to the live pod.
 ///
 /// `Replaced` and `AwaitingTermination` are both outcomes the caller has to
-/// act on rather than wait for a change: a drifted pod has either just been
-/// deleted, or the live pod is already terminating — deleted by an earlier
+/// act on rather than wait for a change: a drifted or exited pod has either just
+/// been deleted, or the live pod is already terminating — deleted by an earlier
 /// reconcile, an eviction or the lost-node sweep — and hasn't gone yet. Either
 /// way nothing has recreated it, so the reconcile has to come back.
 pub(crate) enum PodApply {
@@ -56,6 +56,20 @@ impl RunnerReconciler {
             // Nothing to apply to a pod on its way out, and its affinity must
             // not outlive it: the replacement is decided afresh once it's gone.
             return Ok(PodApply::AwaitingTermination);
+        }
+        if live.as_ref().is_some_and(has_exited) {
+            // A pod the kubelet rejected or evicted under node pressure, or that
+            // a node shutdown stopped, stays behind as Failed and never runs
+            // again. Its spec still matches, so the apply below would change
+            // nothing and leave the runner down.
+            ctx.api_namespaced::<Pod>(namespace)
+                .delete_opt(runner.name()?)
+                .await?;
+            tracing::info!(
+                runner = runner.name()?,
+                "replaced an exited pod; requeuing to recreate it"
+            );
+            return Ok(PodApply::Replaced);
         }
         let live_affinity = live.map(|live| live.spec.and_then(|spec| spec.affinity));
         let affinity =
@@ -214,6 +228,18 @@ fn runner_env<'a>(pod: &'a Pod, name: &str) -> Option<&'a str> {
 /// finished going away yet.
 fn is_terminating(pod: &Pod) -> bool {
     pod.metadata.deletion_timestamp.is_some()
+}
+
+/// Whether the live pod has exited for good. Runner pods restart their
+/// containers, so only the kubelet ends one: by rejecting or evicting it, or
+/// on a node shutdown.
+fn has_exited(pod: &Pod) -> bool {
+    matches!(
+        pod.status
+            .as_ref()
+            .and_then(|status| status.phase.as_deref()),
+        Some("Succeeded" | "Failed")
+    )
 }
 
 pub(crate) fn runner_port(runner: &Runner) -> i32 {
@@ -445,5 +471,27 @@ mod tests {
         };
         assert!(is_terminating(&deleting));
         assert!(!is_terminating(&Pod::default()));
+    }
+
+    /// The kubelet leaves a pod it rejected or evicted under disk pressure
+    /// behind as Failed, with a spec that still matches: only its phase says
+    /// it has to be replaced.
+    #[test]
+    fn has_exited_reads_a_terminal_phase() {
+        use kubimo::k8s_openapi::api::core::v1::PodStatus;
+        let in_phase = |phase: &str, reason: Option<&str>| Pod {
+            status: Some(PodStatus {
+                phase: Some(phase.to_string()),
+                reason: reason.map(str::to_string),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(has_exited(&in_phase("Failed", Some("Evicted"))));
+        assert!(has_exited(&in_phase("Succeeded", None)));
+        assert!(!has_exited(&in_phase("Running", None)));
+        assert!(!has_exited(&in_phase("Pending", None)));
+        assert!(!has_exited(&in_phase("Unknown", None)));
+        assert!(!has_exited(&Pod::default()));
     }
 }
