@@ -28,7 +28,7 @@ FROM pixi-${TARGETARCH} AS pixi-release
 # marimo source, in a stage of its own so a local checkout can replace it:
 # docker buildx bake marimo --allow=fs.read=<dir> --set marimo.contexts.marimo-src=<dir>
 FROM scratch AS marimo-src
-ARG MARIMO_GIT=https://github.com/aqora-io/marimo.git#e1a4b9c7d9f9e66dc86fce62e97f9e26489ce91c
+ARG MARIMO_GIT=https://github.com/aqora-io/marimo.git#5d2b2e742c8ee3acf6b7514c869f6a64798035ee
 ADD ${MARIMO_GIT} /
 
 # build marimo
@@ -45,6 +45,8 @@ EOF
 RUN --mount=from=nodejs,src=/mnt,dst=/mnt \
 <<EOF
   tar xf /mnt/node.tar.gz -C /usr/local --strip-components 1 --wildcards '*/bin' '*/share' '*/lib' '*/include'
+  # node's own corepack cannot launch pnpm 12, which marimo pins
+  npm install -g corepack@0.37.0
   corepack enable
 EOF
 

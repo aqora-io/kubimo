@@ -12,7 +12,7 @@ variable "SCCACHE_REGION" {
 
 variable "MARIMO_GIT" {
   # aqora-io branch of our fork
-  default = "https://github.com/aqora-io/marimo.git#e1a4b9c7d9f9e66dc86fce62e97f9e26489ce91c"
+  default = "https://github.com/aqora-io/marimo.git#5d2b2e742c8ee3acf6b7514c869f6a64798035ee"
 }
 
 group "default" {
