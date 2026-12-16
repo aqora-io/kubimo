@@ -184,8 +184,8 @@ impl RunnerReconciler {
 
         if needs_requeue {
             // apply_pod either just deleted a pod whose immutable runtimeClassName
-            // had drifted (and logged it), or found one an earlier reconcile had
-            // already deleted for the same reason and still Terminating. Either
+            // had drifted or that had exited (and logged it), or found one an
+            // earlier reconcile had already deleted and still Terminating. Either
             // way nothing has recreated it, and its deletion is not a change this
             // controller can wait on, so come back once the old one has finished
             // terminating and the name is free again.
