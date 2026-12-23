@@ -2,6 +2,16 @@ apiVersion: v1
 entries:
   kubimo-controller:
   - apiVersion: v2
+    appVersion: 0.2.22
+    created: "2026-12-23T14:41:28.993365419Z"
+    description: Kubimo Controller
+    digest: f58ad70de4fb66e7e447b91bdb6e7a4e22b344f90f71b6d3ea467ccc1cc9709e
+    name: kubimo-controller
+    type: application
+    urls:
+    - https://github.com/aqora-io/kubimo/releases/download/kubimo-controller-0.2.22/kubimo-controller-0.2.22.tgz
+    version: 0.2.22
+  - apiVersion: v2
     appVersion: 0.2.21
     created: "2026-12-16T16:21:53.976745021Z"
     description: Kubimo Controller
@@ -1141,4 +1151,4 @@ entries:
     urls:
     - https://github.com/aqora-io/kubimo/releases/download/kubimo-controller-0.1.0/kubimo-controller-0.1.0.tgz
     version: 0.1.0
-generated: "2026-12-16T16:21:53.97722214Z"
+generated: "2026-12-23T14:41:28.993753225Z"
