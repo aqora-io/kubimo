@@ -1,8 +1,10 @@
 //! The volume a workspace's files are mounted from.
 //!
-//! Shared by the runner pod, the cache job and the import job. They mount the
-//! same workspace at the same path, so a difference between them is never a
-//! design choice — it is a bug.
+//! Shared by the runner pod, the cache job, the import job and the notebook
+//! job. They mount the same workspace at the same path, so a difference
+//! between them is never a design choice — it is a bug. (The notebook job
+//! adds a read-only mount of the workspace's files on top; the volume itself
+//! is the same.)
 
 use std::collections::BTreeMap;
 

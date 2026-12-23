@@ -169,6 +169,69 @@ pub fn import_job_immutable() -> Rule {
         .field_path(".spec")
 }
 
+/// The Job is named `<name>-notebook`, and a Job name becomes a pod label
+/// value, which Kubernetes caps at 63 characters. See
+/// [`import_job_name_length`].
+pub fn notebook_job_name_length() -> Rule {
+    Rule::new(include_str!("./notebook_job_name_length.cel"))
+        .message("notebook job name must be at most 54 characters")
+}
+
+/// A `.py` notebook somewhere under the workspace root. The runner script
+/// checks the resolved path again (a symlink may still point out); this keeps
+/// an obviously bad one from ever becoming a Job. Only `.py`: a markdown
+/// notebook's environment is synced through a carrier file written next to
+/// it, and the workspace is mounted read-only. No `$`: Kubernetes expands
+/// `$(VAR)` in a container's command and env values, which the path is passed
+/// through, so `$(X).py` could run another notebook.
+pub fn notebook_job_notebook_path() -> Rule {
+    Rule::new(include_str!("./notebook_job_notebook_path.cel"))
+        .message(
+            "notebook job notebook must be a relative path to a .py file without empty, . or .. segments, $ or control characters",
+        )
+        .field_path(".spec.notebook")
+}
+
+/// A Workspace name (a DNS-1123 subdomain, as every object name is): one
+/// that can't name a Workspace would fail every reconcile before the missing
+/// Workspace's grace could end it, and the spec is immutable.
+pub fn notebook_job_workspace() -> Rule {
+    Rule::new(include_str!("./notebook_job_workspace.cel"))
+        .message("notebook job workspace must be a valid Workspace name")
+        .field_path(".spec.workspace")
+}
+
+/// A dotted Python module name, as `python -m` takes it: what start.sh and
+/// the runner script pass on as an argument, so nothing else gets through.
+pub fn notebook_job_module() -> Rule {
+    Rule::new(include_str!("./notebook_job_module.cel"))
+        .message("notebook job module must be a dotted Python module name")
+        .field_path(".spec.module")
+}
+
+/// A run happens once; its Job is never re-created or updated, so an edited
+/// spec would describe something that never happens. The same rule as
+/// [`import_job_immutable`].
+pub fn notebook_job_immutable() -> Rule {
+    Rule::new(include_str!("./import_job_immutable.cel"))
+        .message("notebook job spec is immutable")
+        .field_path(".spec")
+}
+
+/// See [`runner_max_memory_greater_than_min`].
+pub fn notebook_job_max_memory_greater_than_min() -> Rule {
+    Rule::new(include_str!("./runner_max_memory_greater_than_min.cel"))
+        .message("notebook job max memory must be greater than or equal to min memory")
+        .field_path(".spec.memory.max")
+}
+
+/// See [`runner_max_memory_greater_than_min`].
+pub fn notebook_job_max_cpu_greater_than_min() -> Rule {
+    Rule::new(include_str!("./runner_max_cpu_greater_than_min.cel"))
+        .message("notebook job max cpu must be greater than or equal to min cpu")
+        .field_path(".spec.cpu.max")
+}
+
 pub fn log_level() -> Rule {
     Rule::new(include_str!("./log_level.cel"))
         .message("logLevel must be one of: Debug, Info, Warn, Error, Critical")
@@ -209,6 +272,143 @@ mod tests {
         test_compiles(import_job_immutable());
         test_compiles(log_level());
         test_compiles(pool_name_is_a_service_name());
+        test_compiles(notebook_job_name_length());
+        test_compiles(notebook_job_notebook_path());
+        test_compiles(notebook_job_workspace());
+        test_compiles(notebook_job_module());
+        test_compiles(notebook_job_immutable());
+        test_compiles(notebook_job_max_memory_greater_than_min());
+        test_compiles(notebook_job_max_cpu_greater_than_min());
+    }
+
+    fn admits_notebook(rule: &Rule, spec: serde_json::Value) -> bool {
+        use cel_interpreter::{Context, Value};
+        let mut ctx = Context::default();
+        ctx.add_variable(
+            "self",
+            serde_json::json!({"metadata": {"name": "nj"}, "spec": spec}),
+        )
+        .unwrap();
+        Program::compile(&rule.rule).unwrap().execute(&ctx).unwrap() == Value::Bool(true)
+    }
+
+    #[test]
+    fn notebook_job_modules_are_dotted_python_names() {
+        let rule = notebook_job_module();
+        assert!(admits_notebook(
+            &rule,
+            serde_json::json!({"notebook": "nb.py"})
+        ));
+        for module in ["aqora", "aqora.competitions.evaluate", "_m.x2"] {
+            assert!(
+                admits_notebook(
+                    &rule,
+                    serde_json::json!({"notebook": "nb.py", "module": module})
+                ),
+                "{module}"
+            );
+        }
+        for module in ["", "-m", "a..b", ".a", "a.", "2a", "a b", "a;rm", "a-b"] {
+            assert!(
+                !admits_notebook(
+                    &rule,
+                    serde_json::json!({"notebook": "nb.py", "module": module})
+                ),
+                "{module:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn notebook_job_notebooks_are_relative_python_files() {
+        let rule = notebook_job_notebook_path();
+        for path in [
+            "nb.py",
+            "verify/My Verifier.py",
+            "a/.hidden.py",
+            "-odd.py",
+            "a..b.py",
+        ] {
+            assert!(
+                admits_notebook(&rule, serde_json::json!({"notebook": path})),
+                "{path}"
+            );
+        }
+        for path in [
+            "/abs.py",
+            "../a.py",
+            "a/../b.py",
+            "a/./b.py",
+            "a//b.py",
+            "./a.py",
+            "a/",
+            "..",
+            "nb.md",
+            "nb.ipynb",
+            "nb",
+            "a\tb.py",
+            "a\u{7f}.py",
+            "$(EXAMPLE).py",
+            "a/$$.py",
+            "$HOME.py",
+        ] {
+            assert!(
+                !admits_notebook(&rule, serde_json::json!({"notebook": path})),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn notebook_job_workspaces_are_object_names() {
+        let rule = notebook_job_workspace();
+        let long = "a".repeat(253);
+        for workspace in ["ws", "my-workspace", "a.b-c.d", "0a", long.as_str()] {
+            assert!(
+                admits_notebook(
+                    &rule,
+                    serde_json::json!({"workspace": workspace, "notebook": "nb.py"})
+                ),
+                "{workspace}"
+            );
+        }
+        let too_long = "a".repeat(254);
+        for workspace in [
+            "",
+            "-a",
+            "a-",
+            "A",
+            "a_b",
+            "a..b",
+            ".a",
+            "a/b",
+            "a b",
+            too_long.as_str(),
+        ] {
+            assert!(
+                !admits_notebook(
+                    &rule,
+                    serde_json::json!({"workspace": workspace, "notebook": "nb.py"})
+                ),
+                "{workspace:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn notebook_job_names_leave_room_for_their_job_suffix() {
+        use cel_interpreter::{Context, Value};
+        let program = Program::compile(&notebook_job_name_length().rule).unwrap();
+        let accepts = |name: &str| {
+            let mut ctx = Context::default();
+            ctx.add_variable("self", serde_json::json!({"metadata": {"name": name}}))
+                .unwrap();
+            program.execute(&ctx).unwrap() == Value::Bool(true)
+        };
+        assert!(accepts(&"a".repeat(54)));
+        assert!(!accepts(&"a".repeat(55)));
+        // `<name>-notebook` is then a valid label value.
+        assert_eq!(format!("{}-notebook", "a".repeat(54)).len(), 63);
     }
 
     /// Warm pods are named `<pool>-<8 hex>`, and each pod's Service after the
