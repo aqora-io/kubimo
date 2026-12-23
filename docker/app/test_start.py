@@ -78,7 +78,7 @@ def _free_port() -> int:
 
 
 @contextlib.contextmanager
-def _serving(tmp_path, workspace, command, *, token_via="flag", env=None):
+def _serving(tmp_path, workspace, command, *, token_via="flag", env=None, args=()):
     """start.sh serving `workspace` as a runner pod runs it, until the block
     ends. Yields the port and the file collecting everything it printed."""
     port = _free_port()
@@ -93,7 +93,7 @@ def _serving(tmp_path, workspace, command, *, token_via="flag", env=None):
     # environment variables point at do not move.
     child_env["HOME"] = str(home)
     child_env.update(env or {})
-    argv = ["bash", START, command, "--host", "127.0.0.1", "--port", str(port)]
+    argv = ["bash", START, command, "--host", "127.0.0.1", "--port", str(port), *args]
     if token_via == "flag":
         argv += ["--token", TOKEN]
     else:
@@ -175,6 +175,41 @@ def test_the_token_reaches_marimo_on_stdin_alone(tmp_path, command, token_via):
         # ...and nothing else did: kernels inherit the server's environment.
         assert _processes_holding(TOKEN.encode()) == []
     assert TOKEN not in log.read_text()
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _session_cookie(port: int) -> str:
+    """The cookie marimo sets when the platform's iframe first opens the page
+    with its token, on the redirect that strips the token off."""
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        response = opener.open(
+            f"http://127.0.0.1:{port}/?access_token={TOKEN}", timeout=10
+        )
+    except urllib.error.HTTPError as error:
+        response = error
+    return response.headers.get("Set-Cookie", "")
+
+
+@pytest.mark.parametrize(
+    "origin, partitioned", [("https://kubimo.example", True), (None, False)]
+)
+@pytest.mark.parametrize("command", ["edit", "run"])
+def test_a_hosted_runner_partitions_its_session_cookie(
+    tmp_path, command, origin, partitioned
+):
+    # The platform embeds runners cross-site: browsers drop any other cookie
+    # there, and the editor loses its session on the next request.
+    workspace = _workspace(tmp_path, {"readme.py": HEADER + NOTEBOOK})
+    args = ["--origin", origin] if origin else []
+    with _serving(tmp_path, workspace, command, args=args) as (port, _log):
+        cookie = _session_cookie(port).lower()
+    assert "secure" in cookie, cookie
+    assert ("partitioned" in cookie) is partitioned, cookie
 
 
 def _environments_of(program: bytes) -> list[list[bytes]]:
